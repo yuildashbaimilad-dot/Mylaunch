@@ -1,11 +1,16 @@
 package com.example.launcher
 
+import android.animation.ValueAnimator
 import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetHostView
 import android.appwidget.AppWidgetProviderInfo
 import android.content.Context
 import android.graphics.Color
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.text.TextUtils
 import android.util.AttributeSet
 import android.view.Gravity
@@ -15,17 +20,38 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
-import android.widget.EditText
+import android.view.animation.PathInterpolator
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import androidx.core.widget.doAfterTextChanged
-import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
+
+/** Плавное «быстрое → мягкое» замедление (Material emphasized decelerate). */
+val Emphasized = PathInterpolator(0.05f, 0.7f, 0.1f, 1f)
+val Accelerated = PathInterpolator(0.3f, 0f, 0.8f, 0.15f)
+
+/** Размытие (Android 12+). На старых версиях ничего не делает. */
+fun View.setBlur(r: Float) {
+    if (Build.VERSION.SDK_INT >= 31) {
+        setRenderEffect(if (r < 0.5f) null else RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP))
+    }
+}
+
+fun View.pressAnim() {
+    setOnTouchListener { v, ev ->
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.88f).scaleY(0.88f)
+                .setStartDelay(0).setDuration(90).setInterpolator(DecelerateInterpolator()).start()
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.animate().scaleX(1f).scaleY(1f)
+                .setStartDelay(0).setDuration(260).setInterpolator(OvershootInterpolator(3f)).start()
+        }
+        false
+    }
+}
 
 /** Позиция в сетке: ячейка (cx, cy) и размер в ячейках (sx, sy). */
 class CellLp(var cx: Int, var cy: Int, var sx: Int = 1, var sy: Int = 1) :
@@ -68,6 +94,13 @@ class CellLayout(c: Context) : ViewGroup(c) {
     override fun generateLayoutParams(attrs: AttributeSet?): LayoutParams = CellLp(0, 0)
 }
 
+private fun styleLabel(t: TextView) {
+    t.setTextColor(Color.WHITE); t.textSize = 11.5f; t.maxLines = 1
+    t.ellipsize = TextUtils.TruncateAt.END; t.gravity = Gravity.CENTER
+    t.setShadowLayer(6f, 0f, 1f, 0xCC000000.toInt())
+    t.setPadding(t.context.dp(3), t.context.dp(3), t.context.dp(3), 0)
+}
+
 /** Иконка + подпись, с пружинной анимацией нажатия. */
 class IconCell(c: Context) : LinearLayout(c) {
     val img = ImageView(c)
@@ -76,23 +109,10 @@ class IconCell(c: Context) : LinearLayout(c) {
     init {
         orientation = VERTICAL
         gravity = Gravity.CENTER
-        label.apply {
-            setTextColor(Color.WHITE); textSize = 11.5f; maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER
-            setShadowLayer(6f, 0f, 1f, 0xCC000000.toInt())
-            setPadding(context.dp(3), context.dp(3), context.dp(3), 0)
-        }
+        styleLabel(label)
         addView(img, LayoutParams(context.dp(64), context.dp(64)))
         addView(label, LayoutParams(MATCH, WRAP))
-        setOnTouchListener { v, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.86f).scaleY(0.86f)
-                    .setStartDelay(0).setDuration(90).setInterpolator(DecelerateInterpolator()).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.animate().scaleX(1f).scaleY(1f)
-                    .setStartDelay(0).setDuration(280).setInterpolator(OvershootInterpolator(3f)).start()
-            }
-            false
-        }
+        pressAnim()
     }
 
     fun setup(sizeDp: Int, labels: Boolean) {
@@ -103,6 +123,66 @@ class IconCell(c: Context) : LinearLayout(c) {
     fun bind(e: AppEntry) {
         img.setImageDrawable(Icons.load(context, e))
         label.text = e.label
+    }
+}
+
+/** Папка 1x1: квадрат с мини-иконками 2x2 и названием. */
+class FolderPreviewCell(c: Context) : LinearLayout(c) {
+    private val box = FrameLayout(c)
+    private val label = TextView(c)
+
+    init {
+        orientation = VERTICAL
+        gravity = Gravity.CENTER
+        styleLabel(label)
+        addView(box, LayoutParams(context.dp(64), context.dp(64)))
+        addView(label, LayoutParams(MATCH, WRAP))
+        pressAnim()
+    }
+
+    fun bind(sizeDp: Int, labels: Boolean, name: String, icons: List<Drawable>) {
+        val s = context.dp(sizeDp)
+        box.layoutParams = LayoutParams(s, s)
+        box.background = GradientDrawable().apply {
+            cornerRadius = s * 0.28f; setColor(0x55FFFFFF); setStroke(context.dp(1), 0x33FFFFFF)
+        }
+        box.removeAllViews()
+        val pad = (s * 0.1f).toInt()
+        val m = (s - 2 * pad) / 2
+        for (i in 0 until min(4, icons.size)) {
+            val iv = ImageView(context)
+            iv.setImageDrawable(icons[i])
+            val lp = FrameLayout.LayoutParams(m - 2, m - 2)
+            lp.leftMargin = pad + (i % 2) * m + 1
+            lp.topMargin = pad + (i / 2) * m + 1
+            box.addView(iv, lp)
+        }
+        label.visibility = if (labels) VISIBLE else GONE
+        label.text = name
+    }
+}
+
+/** Адаптер сетки приложений (для поиска и окна папки). */
+class AppAdapter(
+    private val onClick: (AppEntry, View) -> Unit,
+    private val onLong: (AppEntry) -> Unit
+) : RecyclerView.Adapter<AppAdapter.VH>() {
+    var list: List<AppEntry> = emptyList()
+    var iconDp = 64
+    var labels = true
+    var cellH = 0
+
+    class VH(val cell: IconCell) : RecyclerView.ViewHolder(cell)
+
+    override fun getItemCount() = list.size
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) = VH(IconCell(parent.context))
+    override fun onBindViewHolder(h: VH, pos: Int) {
+        val e = list[pos]
+        h.cell.layoutParams = RecyclerView.LayoutParams(MATCH, cellH)
+        h.cell.setup(iconDp, labels)
+        h.cell.bind(e)
+        h.cell.setOnClickListener { onClick(e, h.cell) }
+        h.cell.setOnLongClickListener { onLong(e); true }
     }
 }
 

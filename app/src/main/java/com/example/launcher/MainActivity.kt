@@ -1,5 +1,6 @@
 package com.example.launcher
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.ActivityOptions
 import android.app.AlertDialog
@@ -8,6 +9,7 @@ import android.appwidget.AppWidgetProviderInfo
 import android.content.ClipData
 import android.content.Intent
 import android.content.pm.LauncherApps
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -15,18 +17,26 @@ import android.graphics.Outline
 import android.graphics.drawable.GradientDrawable
 import android.media.ThumbnailUtils
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.UserHandle
+import android.provider.MediaStore
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.DragEvent
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.BaseAdapter
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -36,6 +46,8 @@ import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.doAfterTextChanged
+import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import kotlin.math.abs
@@ -43,10 +55,11 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Лаунчер без меню приложений: все приложения лежат на рабочих столах.
- * Сетка (колонки x строки) задаётся в настройках и НЕ зависит от размера иконок.
+ * Лаунчер без меню приложений: все приложения лежат на рабочих столах, есть док,
+ * папки 1×1 / 2×1 / 1×2 / 2×2 / 4×4, виджеты, поиск и размытие во время анимаций.
  */
 class MainActivity : Activity() {
 
@@ -83,7 +96,19 @@ class MainActivity : Activity() {
     private var edgeDir = 0
     private var idSeq = System.nanoTime()
 
+    private var overlay: View? = null
+    private var searchPanel: LinearLayout? = null
+    private var insetTop = 0
+    private var insetBottom = 0
+    private var imeBottom = 0
+    private var blurAnim: ValueAnimator? = null
+    private var contentBlur = 0f
+
     private fun nextId() = ++idSeq
+
+    private fun glass(r: Int, color: Int) = GradientDrawable().apply {
+        cornerRadius = dp(r).toFloat(); setColor(color); setStroke(dp(1), 0x22FFFFFF)
+    }
 
     // ------------------------------------------------------------ lifecycle
 
@@ -94,7 +119,7 @@ class MainActivity : Activity() {
         host = LauncherHost(this)
         Repo.reload(this)
         items.addAll(Store.load(this))
-        pageCount = max(1, (items.filter { it.page >= 0 }.maxOfOrNull { it.page } ?: 0) + 1)
+        pageCount = max(Prefs.minPages(this), (items.filter { it.page >= 0 }.maxOfOrNull { it.page } ?: 0) + 1)
         lastRev = Prefs.rev(this)
 
         root = FrameLayout(this)
@@ -103,13 +128,15 @@ class MainActivity : Activity() {
         pager = ViewPager2(this).apply {
             adapter = PageAdapter()
             offscreenPageLimit = pageCount
+            // Плавный 3D-переход + размытие соседних страниц (Android 12+)
             setPageTransformer { page, pos ->
                 val a = min(abs(pos), 1f)
-                page.alpha = 1f - a * 0.6f
-                val s = 1f - a * 0.12f
+                page.alpha = 1f - a * 0.55f
+                val s = 1f - a * 0.1f
                 page.scaleX = s; page.scaleY = s
                 page.cameraDistance = 9000f * resources.displayMetrics.density
-                page.rotationY = -pos * 14f
+                page.rotationY = -pos * 12f
+                if (Build.VERSION.SDK_INT >= 31) page.setBlur(if (a < 0.03f) 0f else (a * 18f).roundToInt().toFloat())
             }
             registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
                 override fun onPageSelected(position: Int) = updateDots(position)
@@ -118,12 +145,21 @@ class MainActivity : Activity() {
         content.addView(pager, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
         dots = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        content.addView(dots, LinearLayout.LayoutParams(MATCH, dp(28)))
+        content.addView(dots, LinearLayout.LayoutParams(MATCH, dp(24)))
         rebuildDots()
+
+        val searchPill = TextView(this).apply {
+            text = "🔍   Поиск приложений"; textSize = 15f; setTextColor(0xCCFFFFFF.toInt())
+            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(20), 0, dp(20), 0)
+            background = glass(22, 0x40FFFFFF)
+            setOnClickListener { openSearch() }
+            pressAnim()
+        }
+        content.addView(searchPill, LinearLayout.LayoutParams(MATCH, dp(44)).apply { setMargins(dp(16), dp(4), dp(16), dp(8)) })
 
         dock = CellLayout(this).apply {
             rows = 1
-            background = GradientDrawable().apply { cornerRadius = dp(28).toFloat(); setColor(0x33000000) }
+            background = glass(28, 0x33FFFFFF)
             setOnLongClickListener { showHomeMenu(); true }
         }
         content.addView(dock, LinearLayout.LayoutParams(MATCH, dp(96)).apply { bottomMargin = dp(8) })
@@ -138,9 +174,13 @@ class MainActivity : Activity() {
         setContentView(root)
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, ins ->
             val s = ins.getInsets(WindowInsetsCompat.Type.systemBars())
+            val ime = ins.getInsets(WindowInsetsCompat.Type.ime())
+            val changed = s.top != insetTop || s.bottom != insetBottom
+            insetTop = s.top; insetBottom = s.bottom; imeBottom = ime.bottom
             content.setPadding(0, s.top, 0, s.bottom)
             (removeZone.layoutParams as FrameLayout.LayoutParams).topMargin = s.top
-            root.post { relayoutGrid() }
+            searchPanel?.setPadding(0, s.top + dp(8), 0, max(s.bottom, ime.bottom))
+            if (changed) root.post { relayoutGrid() }
             ins
         }
         content.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
@@ -164,6 +204,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (overlay == null) restoreContent()
         val r = Prefs.rev(this)
         if (r != lastRev) {
             lastRev = r
@@ -175,12 +216,32 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.hasCategory(Intent.CATEGORY_HOME)) pager.setCurrentItem(0, true)
+        if (intent.hasCategory(Intent.CATEGORY_HOME)) {
+            if (overlay != null) closeOverlay() else pager.setCurrentItem(0, true)
+        }
     }
 
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
-        pager.setCurrentItem(0, true)
+        if (overlay != null) closeOverlay() else pager.setCurrentItem(0, true)
+    }
+
+    // свайп вниз по рабочему столу -> поиск
+    private val gesture by lazy {
+        GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+                if (e1 == null || overlay != null) return false
+                val dy = e2.y - e1.y
+                val dx = e2.x - e1.x
+                if (dy > dp(110) && abs(dy) > abs(dx) * 1.5f && vy > 1000) openSearch()
+                return false
+            }
+        })
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        gesture.onTouchEvent(ev)
+        return super.dispatchTouchEvent(ev)
     }
 
     private val appCb = object : LauncherApps.Callback() {
@@ -195,6 +256,27 @@ class MainActivity : Activity() {
         runOnUiThread { Repo.reload(this); render() }
     }
 
+    // ------------------------------------------------------------ blur / dim animations
+
+    private fun blurContent(to: Float, dur: Long) {
+        if (Build.VERSION.SDK_INT < 31) return
+        blurAnim?.cancel()
+        blurAnim = ValueAnimator.ofFloat(contentBlur, to).apply {
+            duration = dur
+            interpolator = DecelerateInterpolator(1.4f)
+            addUpdateListener { contentBlur = it.animatedValue as Float; content.setBlur(contentBlur) }
+            start()
+        }
+    }
+
+    private fun dimContent(scale: Float, alpha: Float, blur: Float, dur: Long = 280) {
+        content.animate().scaleX(scale).scaleY(scale).alpha(alpha).setStartDelay(0)
+            .setDuration(dur).setInterpolator(Emphasized).start()
+        blurContent(blur, dur)
+    }
+
+    private fun restoreContent() = dimContent(1f, 1f, 0f, 300)
+
     // ------------------------------------------------------------ grid / render
 
     private fun relayoutGrid() { computeGrid(); render() }
@@ -207,7 +289,7 @@ class MainActivity : Activity() {
         cols = Prefs.cols(this)
         rows = Prefs.rows(this)
         cellW = w / cols
-        cellH = max(dp(40), (h - dp(28) - dp(8)) / (rows + 1))
+        cellH = max(dp(40), (h - dp(88)) / (rows + 1))
         val labelH = if (Prefs.labels(this)) dp(22) else 0
         val maxIcon = min(cellW - dp(8), cellH - labelH - dp(6))
         iconDp = (min(dp(Prefs.iconDp(this)), maxIcon) / resources.displayMetrics.density).toInt().coerceAtLeast(24)
@@ -218,18 +300,52 @@ class MainActivity : Activity() {
 
     private fun render() {
         if (!gridReady) return
+        initDock()
         syncApps()
         normalize()
-        setPageCount(max(1, (items.filter { it.page >= 0 }.maxOfOrNull { it.page } ?: 0) + 1))
+        setPageCount(max(Prefs.minPages(this), (items.filter { it.page >= 0 }.maxOfOrNull { it.page } ?: 0) + 1))
         for ((p, cl) in pages.toMap()) fill(cl, p)
         fill(dock, -1)
     }
 
-    /** Все установленные приложения автоматически лежат на столах; удалённые убираются. */
+    private fun defaultPackages(): List<String> {
+        val pm = packageManager
+        val res = ArrayList<String>()
+        fun add(i: Intent) {
+            val pkg = pm.resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+            if (pkg != null && pkg != "android" && pkg !in res) res.add(pkg)
+        }
+        add(Intent(Intent.ACTION_DIAL))
+        add(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MESSAGING))
+        add(Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")))
+        add(Intent(MediaStore.ACTION_IMAGE_CAPTURE))
+        return res
+    }
+
+    /** При первом запуске кладём в док телефон, сообщения, браузер и камеру. */
+    private fun initDock() {
+        if (Prefs.dockInit(this) || Repo.apps.isEmpty()) return
+        Prefs.setDockInit(this, true)
+        var x = 0
+        for (pkg in defaultPackages()) {
+            if (x >= cols) break
+            val e = Repo.apps.firstOrNull { it.cn.packageName == pkg } ?: continue
+            val key = e.cn.flattenToString()
+            items.removeAll { it.type == 0 && it.cn == key }
+            if (!free(-1, x, 0, 1, 1, null)) { x++; continue }
+            items.add(Item(nextId(), 0, -1, x++, 0, 1, 1, key, -1))
+        }
+    }
+
+    /** Все установленные приложения автоматически лежат на столах или в папках. */
     private fun syncApps() {
         if (Repo.apps.isEmpty()) return
         items.removeAll { it.type == 0 && Repo.find(it.cn) == null }
-        val have = items.filter { it.type == 0 }.map { it.cn }.toHashSet()
+        for (f in items) if (f.type == 2) f.kids.removeAll { Repo.find(it) == null }
+        val have = HashSet<String>()
+        for (i in items) {
+            if (i.type == 0) have.add(i.cn) else if (i.type == 2) have.addAll(i.kids)
+        }
         for (e in Repo.apps) {
             val key = e.cn.flattenToString()
             if (key in have) continue
@@ -257,15 +373,232 @@ class MainActivity : Activity() {
                     setOnLongClickListener { startDrag(it, item); true }
                 }
             }
+            2 -> makeFolder(item)
             else -> makeWidget(item) ?: return
         }
         cl.addView(v, CellLp(item.x, item.y, item.sx, item.sy))
         if (popIn) {
             v.alpha = 0f; v.scaleX = 0.6f; v.scaleY = 0.6f
-            v.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(min(index, 20) * 25L).setDuration(320)
-                .setInterpolator(OvershootInterpolator(1.5f)).start()
+            v.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(min(index, 20) * 22L).setDuration(300)
+                .setInterpolator(OvershootInterpolator(1.4f)).start()
         }
     }
+
+    // ------------------------------------------------------------ folders
+
+    private fun makeFolder(item: Item): View {
+        val ctx = this
+        val apps = item.kids.mapNotNull { Repo.find(it) }
+        val frame = FrameLayout(this).apply { setPadding(dp(3), dp(3), dp(3), dp(3)) }
+
+        if (item.sx == 1 && item.sy == 1) {
+            val cell = FolderPreviewCell(this).apply {
+                bind(iconDp, Prefs.labels(ctx), item.name, apps.take(4).map { Icons.load(ctx, it) })
+                setOnClickListener { openFolder(item) }
+                setOnLongClickListener { startDrag(frame, item); true }
+            }
+            frame.addView(cell, FrameLayout.LayoutParams(MATCH, MATCH))
+            return frame
+        }
+
+        val card = FrameLayout(this).apply {
+            background = glass(22, 0x40FFFFFF)
+            setOnClickListener { openFolder(item) }
+            setOnLongClickListener { startDrag(frame, item); true }
+        }
+        frame.addView(card, FrameLayout.LayoutParams(MATCH, MATCH))
+        val slots = item.sx * item.sy
+        val overflow = apps.size > slots
+        val show = if (overflow) slots - 1 else apps.size
+        val inner = CellLayout(this).apply { cols = item.sx; rows = item.sy }
+        for (i in 0 until show) {
+            val e = apps[i]
+            val ic = IconCell(this).apply {
+                setup(max(24, iconDp - 6), Prefs.labels(ctx)); bind(e)
+                setOnClickListener { launch(e, it) }
+                setOnLongClickListener { startDrag(frame, item); true }
+            }
+            inner.addView(ic, CellLp(i % item.sx, i / item.sx))
+        }
+        if (overflow) {
+            val more = TextView(this).apply {
+                text = "+${apps.size - show}"; textSize = 20f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+                setOnClickListener { openFolder(item) }
+                setOnLongClickListener { startDrag(frame, item); true }
+            }
+            inner.addView(more, CellLp(show % item.sx, show / item.sx))
+        }
+        card.addView(inner, FrameLayout.LayoutParams(MATCH, MATCH))
+        if (apps.isEmpty()) card.addView(TextView(this).apply {
+            text = "${item.name}\nПеретащите сюда приложения"
+            setTextColor(0xAAFFFFFF.toInt()); gravity = Gravity.CENTER; textSize = 13f
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }, FrameLayout.LayoutParams(MATCH, MATCH))
+        return frame
+    }
+
+    private fun openFolder(item: Item) {
+        if (overlay != null) return
+        val ctx = this
+        val apps = item.kids.mapNotNull { Repo.find(it) }
+        val ov = FrameLayout(this).apply { setBackgroundColor(0x55000000); setOnClickListener { closeOverlay() } }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glass(30, 0xE61C1C26.toInt())
+            setPadding(dp(10), dp(16), dp(10), dp(12))
+            isClickable = true
+        }
+        val title = TextView(this).apply {
+            text = item.name; textSize = 20f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(10))
+        }
+        title.setOnClickListener {
+            prompt("Название папки", item.name) { n ->
+                if (n.isNotEmpty()) { item.name = n; save(); title.text = n; render() }
+            }
+        }
+        card.addView(title, LinearLayout.LayoutParams(MATCH, WRAP))
+        val c = min(cols, 4)
+        if (apps.isEmpty()) {
+            card.addView(TextView(this).apply {
+                text = "Пусто. Перетащите приложения на папку на рабочем столе."
+                setTextColor(0x99FFFFFF.toInt()); gravity = Gravity.CENTER
+                setPadding(dp(16), dp(24), dp(16), dp(24))
+            })
+        } else {
+            val ad = AppAdapter(
+                { e, v -> launch(e, v); root.postDelayed({ closeOverlay(false, false) }, 450) },
+                { e -> showFolderAppMenu(item, e) })
+            ad.list = apps; ad.iconDp = iconDp; ad.labels = Prefs.labels(this); ad.cellH = cellH
+            val rowsN = ceil(apps.size / c.toFloat()).toInt()
+            val h = min(rowsN * cellH, (root.height * 0.6f).toInt())
+            val rv = RecyclerView(this).apply { layoutManager = GridLayoutManager(ctx, c); adapter = ad }
+            card.addView(rv, LinearLayout.LayoutParams(MATCH, h))
+        }
+        ov.addView(card, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.CENTER).apply { setMargins(dp(20), 0, dp(20), 0) })
+        root.addView(ov, FrameLayout.LayoutParams(MATCH, MATCH))
+        overlay = ov
+        ov.alpha = 0f; card.scaleX = 0.8f; card.scaleY = 0.8f
+        ov.animate().alpha(1f).setDuration(220).start()
+        card.animate().scaleX(1f).scaleY(1f).setDuration(320).setInterpolator(OvershootInterpolator(1.1f)).start()
+        dimContent(0.95f, 0.8f, 16f)
+    }
+
+    private fun showFolderAppMenu(folder: Item, e: AppEntry) {
+        val l = arrayOf("Убрать из папки", "Сменить иконку…", "Сбросить иконку", "О приложении", "Удалить приложение")
+        AlertDialog.Builder(this).setTitle(e.label).setItems(l) { _, i ->
+            when (i) {
+                0 -> { folder.kids.remove(e.cn.flattenToString()); save(); closeOverlay(false); render(); openFolder(folder) }
+                1 -> pickIcon(e)
+                2 -> { Icons.customFile(this, e).delete(); closeOverlay(false); render(); openFolder(folder) }
+                3 -> startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${e.cn.packageName}")))
+                4 -> uninstall(e)
+            }
+        }.show()
+    }
+
+    private fun showFolderMenu(item: Item) {
+        val l = arrayOf("Открыть", "Переименовать", "Размер…", "Удалить папку")
+        AlertDialog.Builder(this).setTitle(item.name).setItems(l) { _, i ->
+            when (i) {
+                0 -> openFolder(item)
+                1 -> prompt("Название папки", item.name) { n -> if (n.isNotEmpty()) { item.name = n; save(); render() } }
+                2 -> chooseSize { sx, sy -> if (!resizeTo(item, sx, sy)) toast("Нет места") }
+                3 -> removeItem(item)
+            }
+        }.show()
+    }
+
+    private fun chooseSize(done: (Int, Int) -> Unit) {
+        val sizes = arrayOf(1 to 1, 2 to 1, 1 to 2, 2 to 2, 4 to 4)
+        val names = sizes.map { "${it.first}×${it.second}" }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("Размер папки").setItems(names) { _, i ->
+            done(sizes[i].first, sizes[i].second)
+        }.show()
+    }
+
+    private fun newFolder() {
+        chooseSize { sx, sy ->
+            prompt("Название папки", "Папка") { n ->
+                val item = Item(nextId(), 2, 0, 0, 0, min(sx, cols), min(sy, rows), "", -1, if (n.isEmpty()) "Папка" else n)
+                placeNew(item)
+            }
+        }
+    }
+
+    private fun prompt(title: String, initial: String, ok: (String) -> Unit) {
+        val et = EditText(this).apply { setText(initial); setSingleLine(); setSelection(text.length) }
+        AlertDialog.Builder(this).setTitle(title).setView(et)
+            .setPositiveButton("OK") { _, _ -> ok(et.text.toString().trim()) }
+            .setNegativeButton("Отмена", null).show()
+    }
+
+    // ------------------------------------------------------------ search
+
+    private fun openSearch() {
+        if (overlay != null) return
+        val ctx = this
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0x66080810)
+            setPadding(0, insetTop + dp(8), 0, max(insetBottom, imeBottom))
+        }
+        val et = EditText(this).apply {
+            hint = "Поиск приложений"; setHintTextColor(0x99FFFFFF.toInt()); setTextColor(Color.WHITE)
+            textSize = 17f; setSingleLine(); imeOptions = EditorInfo.IME_ACTION_SEARCH
+            background = glass(26, 0x33FFFFFF)
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+        }
+        val hint = TextView(this).apply {
+            text = "Введите название приложения"; setTextColor(0x99FFFFFF.toInt()); gravity = Gravity.CENTER
+            textSize = 15f; setPadding(0, dp(40), 0, 0)
+        }
+        val ad = AppAdapter(
+            { e, v -> launch(e, v); root.postDelayed({ closeOverlay(false, false) }, 450) },
+            { e -> showAppMenu(e) })
+        ad.iconDp = iconDp; ad.labels = Prefs.labels(this); ad.cellH = cellH
+        val rv = RecyclerView(this).apply {
+            layoutManager = GridLayoutManager(ctx, cols)
+            adapter = ad
+            clipToPadding = false
+            setPadding(dp(8), dp(8), dp(8), dp(16))
+        }
+        et.doAfterTextChanged { t ->
+            val q = t?.toString()?.trim()?.lowercase() ?: ""
+            ad.list = if (q.isEmpty()) emptyList() else Repo.apps.filter { it.label.lowercase().contains(q) }
+            ad.notifyDataSetChanged()
+            hint.visibility = if (q.isEmpty()) View.VISIBLE else View.GONE
+        }
+        et.setOnEditorActionListener { _, _, _ ->
+            ad.list.firstOrNull()?.let { launch(it, et); root.postDelayed({ closeOverlay(false, false) }, 450) }
+            true
+        }
+        panel.addView(et, LinearLayout.LayoutParams(MATCH, WRAP).apply { setMargins(dp(16), dp(8), dp(16), dp(4)) })
+        panel.addView(hint, LinearLayout.LayoutParams(MATCH, WRAP))
+        panel.addView(rv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        root.addView(panel, FrameLayout.LayoutParams(MATCH, MATCH))
+        overlay = panel; searchPanel = panel
+
+        panel.alpha = 0f; panel.translationY = dp(28).toFloat()
+        panel.animate().alpha(1f).translationY(0f).setDuration(300).setInterpolator(Emphasized).start()
+        dimContent(0.94f, 0.6f, 22f, 300)
+        et.requestFocus()
+        et.postDelayed({ imm.showSoftInput(et, InputMethodManager.SHOW_IMPLICIT) }, 150)
+    }
+
+    private fun closeOverlay(animate: Boolean = true, restore: Boolean = true) {
+        val ov = overlay ?: return
+        overlay = null; searchPanel = null
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(root.windowToken, 0)
+        if (animate) {
+            ov.animate().alpha(0f).setDuration(200).setInterpolator(Accelerated)
+                .withEndAction { root.removeView(ov) }.start()
+        } else root.removeView(ov)
+        if (restore) restoreContent()
+    }
+
+    // ------------------------------------------------------------ widgets view
 
     /** Виджет в аккуратной карточке: отступы, скруглённые углы, полупрозрачная подложка. */
     private fun makeWidget(item: Item): View? {
@@ -318,7 +651,6 @@ class MainActivity : Activity() {
         return null
     }
 
-    /** Добавляет элемент в первую свободную ячейку (по порядку), создавая новые столы при необходимости. */
     private fun place(item: Item): Boolean {
         for (p in 0 until 60) {
             val s = firstFree(p, item.sx, item.sy, null) ?: continue
@@ -329,7 +661,7 @@ class MainActivity : Activity() {
         return false
     }
 
-    /** Ставит виджет в точку; иконки, которые мешают, переезжают на свободные места. */
+    /** Ставит крупный элемент (виджет/папку) в точку; мешающие иконки переезжают на свободные места. */
     private fun placeWidgetAt(item: Item, page: Int, x: Int, y: Int): Boolean {
         val ov = overlapping(page, x, y, item.sx, item.sy, item)
         if (ov.any { it.type != 0 }) return false
@@ -338,6 +670,21 @@ class MainActivity : Activity() {
         if (!items.contains(item)) items.add(item)
         for (o in ov) place(o)
         return true
+    }
+
+    private fun placeNew(item: Item) {
+        val cur = pager.currentItem
+        var page = cur
+        var pos: Pair<Int, Int>? = firstFree(cur, item.sx, item.sy, null)
+        if (pos == null) {
+            loop@ for (y in 0..(rows - item.sy)) for (x in 0..(cols - item.sx)) {
+                if (overlapping(cur, x, y, item.sx, item.sy, null).none { it.type != 0 }) { pos = x to y; break@loop }
+            }
+        }
+        if (pos == null) { page = pageCount; pos = 0 to 0 }
+        placeWidgetAt(item, page, pos.first, pos.second)
+        save(); render()
+        root.post { pager.setCurrentItem(page, true) }
     }
 
     private fun normalize() {
@@ -385,21 +732,23 @@ class MainActivity : Activity() {
         rebuildDots()
     }
 
+    /** Точки страниц: по нажатию — переход на страницу. */
     private fun rebuildDots() {
         dots.removeAllViews()
-        for (i in 0 until pageCount) dots.addView(
-            View(this).apply {
+        for (i in 0 until pageCount) {
+            val cell = FrameLayout(this).apply { setOnClickListener { pager.setCurrentItem(i, true) } }
+            cell.addView(View(this).apply {
                 background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
-            },
-            LinearLayout.LayoutParams(dp(7), dp(7)).apply { setMargins(dp(4), 0, dp(4), 0) }
-        )
+            }, FrameLayout.LayoutParams(dp(7), dp(7), Gravity.CENTER))
+            dots.addView(cell, LinearLayout.LayoutParams(dp(22), dp(24)))
+        }
         updateDots(if (::pager.isInitialized) pager.currentItem else 0)
     }
 
     private fun updateDots(sel: Int) {
         for (i in 0 until dots.childCount) {
             val on = i == sel
-            dots.getChildAt(i).animate().alpha(if (on) 1f else 0.4f)
+            (dots.getChildAt(i) as ViewGroup).getChildAt(0).animate().alpha(if (on) 1f else 0.4f)
                 .scaleX(if (on) 1.5f else 1f).scaleY(if (on) 1.5f else 1f).setDuration(200).start()
         }
     }
@@ -412,16 +761,25 @@ class MainActivity : Activity() {
         try {
             val o = ActivityOptions.makeScaleUpAnimation(v, 0, 0, v.width, v.height)
             startActivity(i, o.toBundle())
+            dimContent(1.1f, 0.5f, 18f, 260)   // «приближение» и размытие рабочего стола при запуске
         } catch (ex: Exception) { toast("Не удалось открыть приложение") }
     }
 
     private fun showHomeMenu() {
-        val l = arrayOf("Виджеты", "Обои", "Настройки лаунчера")
+        val l = arrayOf("Новая папка", "Виджеты", "Добавить страницу", "Убрать пустую страницу", "Обои", "Настройки лаунчера")
         AlertDialog.Builder(this).setItems(l) { _, i ->
             when (i) {
-                0 -> pickWidget()
-                1 -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SET_WALLPAPER), "Обои"))
-                2 -> startActivity(Intent(this, SettingsActivity::class.java))
+                0 -> newFolder()
+                1 -> pickWidget()
+                2 -> {
+                    Prefs.setMinPages(this, pageCount + 1); render()
+                    root.post { pager.setCurrentItem(pageCount - 1, true) }
+                }
+                3 -> if (pageCount > 1 && items.none { it.page == pageCount - 1 }) {
+                    Prefs.setMinPages(this, pageCount - 1); render()
+                } else toast("Последняя страница не пустая")
+                4 -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SET_WALLPAPER), "Обои"))
+                5 -> startActivity(Intent(this, SettingsActivity::class.java))
             }
         }.show()
     }
@@ -430,17 +788,19 @@ class MainActivity : Activity() {
         val l = arrayOf("Сменить иконку…", "Сбросить иконку", "О приложении", "Удалить приложение")
         AlertDialog.Builder(this).setTitle(e.label).setItems(l) { _, i ->
             when (i) {
-                0 -> {
-                    iconTarget = e
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), REQ_ICON)
-                }
+                0 -> pickIcon(e)
                 1 -> { Icons.customFile(this, e).delete(); render() }
                 2 -> startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.parse("package:${e.cn.packageName}")))
                 3 -> uninstall(e)
             }
         }.show()
+    }
+
+    private fun pickIcon(e: AppEntry) {
+        iconTarget = e
+        @Suppress("DEPRECATION")
+        startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), REQ_ICON)
     }
 
     private fun uninstall(e: AppEntry) {
@@ -460,18 +820,20 @@ class MainActivity : Activity() {
         }.show()
     }
 
-    private fun resize(item: Item, dx: Int, dy: Int) {
+    private fun resizeTo(item: Item, sx: Int, sy: Int): Boolean {
         val osx = item.sx; val osy = item.sy
-        val nsx = (osx + dx).coerceIn(1, cols)
-        val nsy = (osy + dy).coerceIn(1, rows)
+        val nsx = sx.coerceIn(1, cols)
+        val nsy = sy.coerceIn(1, rows)
         val nx = min(item.x, cols - nsx)
         val ny = min(item.y, rows - nsy)
         item.sx = nsx; item.sy = nsy
-        if (placeWidgetAt(item, item.page, nx, ny)) {
-            save(); render(); root.post { showWidgetMenu(item) }
-        } else {
-            item.sx = osx; item.sy = osy; toast("Нет места")
-        }
+        if (placeWidgetAt(item, item.page, nx, ny)) { save(); render(); return true }
+        item.sx = osx; item.sy = osy
+        return false
+    }
+
+    private fun resize(item: Item, dx: Int, dy: Int) {
+        if (resizeTo(item, item.sx + dx, item.sy + dy)) root.post { showWidgetMenu(item) } else toast("Нет места")
     }
 
     private fun removeItem(item: Item) {
@@ -502,7 +864,7 @@ class MainActivity : Activity() {
         if (show) {
             removeZone.visibility = View.VISIBLE
             removeZone.alpha = 0f; removeZone.translationY = -dp(30).toFloat()
-            removeZone.animate().alpha(1f).translationY(0f).setDuration(200).start()
+            removeZone.animate().alpha(1f).translationY(0f).setDuration(220).setInterpolator(Emphasized).start()
         } else {
             removeZone.animate().alpha(0f).setDuration(150).withEndAction { removeZone.visibility = View.GONE }.start()
         }
@@ -522,14 +884,14 @@ class MainActivity : Activity() {
             if (n >= pageCount) setPageCount(n + 1)   // новый пустой стол справа
             pager.setCurrentItem(n, true)
         }
-        root.postDelayed(edgeRun, 600)
+        root.postDelayed(edgeRun, 500)
     }
 
     private fun cancelEdge() { edgeRun?.let { root.removeCallbacks(it) }; edgeRun = null; edgeDir = 0 }
 
     private fun handleDrop(item: Item, x: Float, y: Float) {
         if (y <= removeZone.bottom) {
-            if (item.type == 1) removeItem(item) else Repo.find(item.cn)?.let { uninstall(it) }
+            if (item.type == 0) Repo.find(item.cn)?.let { uninstall(it) } else removeItem(item)
             return
         }
         val ro = IntArray(2); root.getLocationInWindow(ro)
@@ -553,7 +915,11 @@ class MainActivity : Activity() {
             val occ = items.firstOrNull {
                 it !== item && it.page == page && cx >= it.x && cx < it.x + it.sx && cy >= it.y && cy < it.y + it.sy
             }
-            if (occ != null && occ.type == 0) {          // обмен местами
+            if (occ != null && occ.type == 2) {                 // приложение -> в папку
+                occ.kids.add(item.cn); items.remove(item); save()
+                toast("В папку «${occ.name}»")
+                return
+            } else if (occ != null && occ.type == 0) {          // обмен местами
                 occ.page = oldP; occ.x = oldX; occ.y = oldY
                 item.page = page; item.x = cx; item.y = cy
             } else {
@@ -570,7 +936,11 @@ class MainActivity : Activity() {
         }
         save()
         if (item.page == oldP && item.x == oldX && item.y == oldY) root.post {
-            if (item.type == 0) Repo.find(item.cn)?.let { showAppMenu(it) } else showWidgetMenu(item)
+            when (item.type) {
+                0 -> Repo.find(item.cn)?.let { showAppMenu(it) }
+                2 -> showFolderMenu(item)
+                else -> showWidgetMenu(item)
+            }
         }
     }
 
@@ -651,19 +1021,8 @@ class MainActivity : Activity() {
         val p = pendingInfo ?: return
         val (sx, sy) = spanFor(p)
         val item = Item(nextId(), 1, 0, 0, 0, sx, sy, p.provider.flattenToString(), pendingId)
-        val cur = pager.currentItem
-        var page = cur
-        var pos: Pair<Int, Int>? = firstFree(cur, sx, sy, null)
-        if (pos == null) {  // стол занят иконками: ищем место, где нет других виджетов, иконки переедут
-            loop@ for (y in 0..(rows - sy)) for (x in 0..(cols - sx)) {
-                if (overlapping(cur, x, y, sx, sy, null).none { it.type != 0 }) { pos = x to y; break@loop }
-            }
-        }
-        if (pos == null) { page = pageCount; pos = 0 to 0 }
-        placeWidgetAt(item, page, pos.first, pos.second)
         pendingId = -1; pendingInfo = null
-        save(); render()
-        root.post { pager.setCurrentItem(page, true) }
+        placeNew(item)
     }
 
     private fun cancelPending() {

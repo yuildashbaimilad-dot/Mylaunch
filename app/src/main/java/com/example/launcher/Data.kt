@@ -19,6 +19,10 @@ object Prefs {
     fun rev(c: Context) = sp(c).getInt("rev", 0)
     fun items(c: Context): String? = sp(c).getString("items", null)
     fun setItems(c: Context, s: String) = sp(c).edit().putString("items", s).apply()
+    fun minPages(c: Context) = sp(c).getInt("min_pages", 1)
+    fun setMinPages(c: Context, v: Int) = sp(c).edit().putInt("min_pages", v).apply()
+    fun dockInit(c: Context) = sp(c).getBoolean("dock_init", false)
+    fun setDockInit(c: Context, v: Boolean) = sp(c).edit().putBoolean("dock_init", v).apply()
 
     private fun put(c: Context, f: SharedPreferences.Editor.() -> Unit) {
         val e = sp(c).edit()
@@ -34,10 +38,14 @@ object Prefs {
     fun touch(c: Context) = put(c) { }
 }
 
-/** type: 0 = приложение, 1 = виджет. page = -1 -> док. */
+/**
+ * type: 0 = приложение, 1 = виджет, 2 = папка.
+ * page = -1 -> док. Для папки: name = название, kids = приложения внутри.
+ */
 data class Item(
     var id: Long, var type: Int, var page: Int, var x: Int, var y: Int,
-    var sx: Int = 1, var sy: Int = 1, var cn: String = "", var widgetId: Int = -1
+    var sx: Int = 1, var sy: Int = 1, var cn: String = "", var widgetId: Int = -1,
+    var name: String = "", var kids: MutableList<String> = mutableListOf()
 )
 
 object Store {
@@ -48,8 +56,10 @@ object Store {
             val a = JSONArray(s)
             for (i in 0 until a.length()) {
                 val o = a.getJSONObject(i)
+                val kids = mutableListOf<String>()
+                o.optJSONArray("k")?.let { ka -> for (j in 0 until ka.length()) kids.add(ka.getString(j)) }
                 out.add(Item(o.getLong("id"), o.getInt("t"), o.getInt("p"), o.getInt("x"), o.getInt("y"),
-                    o.getInt("sx"), o.getInt("sy"), o.getString("cn"), o.getInt("w")))
+                    o.getInt("sx"), o.getInt("sy"), o.getString("cn"), o.getInt("w"), o.optString("n", ""), kids))
             }
         } catch (e: Exception) { }
         return out
@@ -60,6 +70,7 @@ object Store {
         for (i in list) a.put(JSONObject().apply {
             put("id", i.id); put("t", i.type); put("p", i.page); put("x", i.x); put("y", i.y)
             put("sx", i.sx); put("sy", i.sy); put("cn", i.cn); put("w", i.widgetId)
+            put("n", i.name); put("k", JSONArray(i.kids))
         })
         Prefs.setItems(c, a.toString())
     }
