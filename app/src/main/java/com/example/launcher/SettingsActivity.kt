@@ -34,27 +34,19 @@ class SettingsActivity : Activity() {
         }
         col.addView(previewRow, LinearLayout.LayoutParams(MATCH, WRAP))
 
-        val sizeText = TextView(this).apply { textSize = 16f; setPadding(dp(8), dp(16), dp(8), 0) }
-        val seek = SeekBar(this).apply {
-            max = 60
-            progress = Prefs.iconDp(ctx) - 40
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                    Prefs.setIconDp(ctx, 40 + p)
-                    sizeText.text = "Размер иконок: ${40 + p} dp"
-                    refreshPreview()
-                }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
-            })
-        }
-        sizeText.text = "Размер иконок: ${Prefs.iconDp(this)} dp"
-        col.addView(sizeText); col.addView(seek)
+        slider(col, "Размер иконок (dp)", 40, 100, Prefs.iconDp(ctx)) { Prefs.setIconDp(ctx, it); refreshPreview() }
+        slider(col, "Колонок на столе", 3, 6, Prefs.cols(ctx)) { Prefs.setCols(ctx, it) }
+        slider(col, "Строк на столе", 4, 8, Prefs.rows(ctx)) { Prefs.setRows(ctx, it) }
+        col.addView(TextView(this).apply {
+            text = "Сетка не зависит от размера иконок. Иконка не может быть больше ячейки: " +
+                "для очень больших иконок уменьшите число колонок."
+            textSize = 13f; setPadding(dp(8), dp(8), dp(8), dp(8))
+        })
 
         col.addView(Switch(this).apply {
             text = "Подписи под иконками"
             isChecked = Prefs.labels(ctx)
-            setPadding(dp(8), dp(16), dp(8), dp(16))
+            setPadding(dp(8), dp(12), dp(8), dp(12))
             setOnCheckedChangeListener { _, v -> Prefs.setLabels(ctx, v) }
         })
 
@@ -72,11 +64,30 @@ class SettingsActivity : Activity() {
             }
         })
         col.addView(TextView(this).apply {
-            text = "Свою иконку для приложения: долгое нажатие на приложение → «Сменить иконку…»."
+            text = "Свою иконку для приложения: долгое нажатие на иконку и отпустить на месте → «Сменить иконку…»."
             textSize = 13f; setPadding(dp(8), dp(12), dp(8), 0)
         })
         setContentView(ScrollView(this).apply { addView(col) })
         updatePackBtn(); refreshPreview()
+    }
+
+    private fun slider(parent: LinearLayout, title: String, lo: Int, hi: Int, value: Int, onChange: (Int) -> Unit) {
+        val tv = TextView(this).apply {
+            textSize = 16f; setPadding(dp(8), dp(16), dp(8), 0); text = "$title: $value"
+        }
+        val sb = SeekBar(this).apply {
+            max = hi - lo
+            progress = value - lo
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    tv.text = "$title: ${lo + p}"
+                    if (fromUser) onChange(lo + p)
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        parent.addView(tv); parent.addView(sb)
     }
 
     private fun updatePackBtn() {

@@ -13,6 +13,8 @@ object Prefs {
     private fun sp(c: Context) = c.getSharedPreferences("launcher", Context.MODE_PRIVATE)
     fun iconDp(c: Context) = sp(c).getInt("icon_dp", 64)
     fun labels(c: Context) = sp(c).getBoolean("labels", true)
+    fun cols(c: Context) = sp(c).getInt("cols", 4)
+    fun rows(c: Context) = sp(c).getInt("rows", 6)
     fun pack(c: Context) = sp(c).getString("pack", "") ?: ""
     fun rev(c: Context) = sp(c).getInt("rev", 0)
     fun items(c: Context): String? = sp(c).getString("items", null)
@@ -26,6 +28,8 @@ object Prefs {
     }
     fun setIconDp(c: Context, v: Int) = put(c) { putInt("icon_dp", v) }
     fun setLabels(c: Context, v: Boolean) = put(c) { putBoolean("labels", v) }
+    fun setCols(c: Context, v: Int) = put(c) { putInt("cols", v) }
+    fun setRows(c: Context, v: Int) = put(c) { putInt("rows", v) }
     fun setPack(c: Context, v: String) = put(c) { putString("pack", v) }
     fun touch(c: Context) = put(c) { }
 }

@@ -18,20 +18,19 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.UserHandle
 import android.provider.Settings
+import android.util.TypedValue
 import android.view.DragEvent
-import android.view.GestureDetector
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
-import android.view.animation.AccelerateInterpolator
-import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
-import android.view.inputmethod.InputMethodManager
+import android.widget.BaseAdapter
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.ViewCompat
@@ -45,6 +44,10 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
+/**
+ * Лаунчер без меню приложений: все приложения лежат на рабочих столах.
+ * Сетка (колонки x строки) задаётся в настройках и НЕ зависит от размера иконок.
+ */
 class MainActivity : Activity() {
 
     companion object {
@@ -58,20 +61,19 @@ class MainActivity : Activity() {
     private lateinit var pager: ViewPager2
     private lateinit var dock: CellLayout
     private lateinit var dots: LinearLayout
-    private lateinit var drawer: DrawerView
     private lateinit var removeZone: TextView
     private lateinit var host: LauncherHost
     private lateinit var mgr: AppWidgetManager
-    private lateinit var gesture: GestureDetector
 
     private val items = mutableListOf<Item>()
     private val pages = HashMap<Int, CellLayout>()
-    private val pageCount = 3
+    private var pageCount = 1
     private var cols = 4
-    private var rows = 5
+    private var rows = 6
+    private var cellW = 0
     private var cellH = 0
+    private var iconDp = 64
     private var gridReady = false
-    private var drawerOpen = false
     private var popIn = true
     private var lastRev = -1
     private var pendingId = -1
@@ -79,6 +81,9 @@ class MainActivity : Activity() {
     private var iconTarget: AppEntry? = null
     private var edgeRun: Runnable? = null
     private var edgeDir = 0
+    private var idSeq = System.nanoTime()
+
+    private fun nextId() = ++idSeq
 
     // ------------------------------------------------------------ lifecycle
 
@@ -89,8 +94,8 @@ class MainActivity : Activity() {
         host = LauncherHost(this)
         Repo.reload(this)
         items.addAll(Store.load(this))
+        pageCount = max(1, (items.filter { it.page >= 0 }.maxOfOrNull { it.page } ?: 0) + 1)
         lastRev = Prefs.rev(this)
-        cellH = calcCellH()
 
         root = FrameLayout(this)
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -109,67 +114,40 @@ class MainActivity : Activity() {
             registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
                 override fun onPageSelected(position: Int) = updateDots(position)
             })
-            addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
-                if ((r - l != orr - ol || b - t != ob - ot) && r - l > 0 && b - t > 0) {
-                    computeGrid(); render()
-                }
-            }
         }
         content.addView(pager, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
-        dots = LinearLayout(this).apply { gravity = Gravity.CENTER; setOnClickListener { openDrawer() } }
-        for (i in 0 until pageCount) dots.addView(
-            View(this).apply {
-                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
-            },
-            LinearLayout.LayoutParams(dp(7), dp(7)).apply { setMargins(dp(4), 0, dp(4), 0) }
-        )
+        dots = LinearLayout(this).apply { gravity = Gravity.CENTER }
         content.addView(dots, LinearLayout.LayoutParams(MATCH, dp(28)))
+        rebuildDots()
 
         dock = CellLayout(this).apply {
             rows = 1
             background = GradientDrawable().apply { cornerRadius = dp(28).toFloat(); setColor(0x33000000) }
             setOnLongClickListener { showHomeMenu(); true }
         }
-        content.addView(dock, LinearLayout.LayoutParams(MATCH, cellH).apply { bottomMargin = dp(8) })
+        content.addView(dock, LinearLayout.LayoutParams(MATCH, dp(96)).apply { bottomMargin = dp(8) })
         root.addView(content, FrameLayout.LayoutParams(MATCH, MATCH))
 
         removeZone = TextView(this).apply {
-            text = "✕  Убрать"; setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER
+            text = "🗑  Удалить"; setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER
             setBackgroundColor(0xCCD32F2F.toInt()); visibility = View.GONE
         }
         root.addView(removeZone, FrameLayout.LayoutParams(MATCH, dp(64)))
 
-        drawer = DrawerView(this,
-            { e, v -> launch(e, v); root.postDelayed({ closeDrawer(false) }, 450) },
-            { e -> showAppMenu(e, null) })
-        drawer.visibility = View.GONE
-        drawer.setApps(Repo.apps)
-        root.addView(drawer, FrameLayout.LayoutParams(MATCH, MATCH))
-
         setContentView(root)
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, ins ->
             val s = ins.getInsets(WindowInsetsCompat.Type.systemBars())
-            val ime = ins.getInsets(WindowInsetsCompat.Type.ime())
             content.setPadding(0, s.top, 0, s.bottom)
-            drawer.setPadding(0, s.top, 0, max(s.bottom, ime.bottom))
             (removeZone.layoutParams as FrameLayout.LayoutParams).topMargin = s.top
+            root.post { relayoutGrid() }
             ins
         }
+        content.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
+            if (r - l != orr - ol || b - t != ob - ot) root.post { relayoutGrid() }
+        }
         root.setOnDragListener(dragListener)
-
-        gesture = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
-                if (e1 == null) return false
-                val dy = e2.y - e1.y
-                val dx = e2.x - e1.x
-                if (!drawerOpen && dy < -dp(80) && abs(dy) > abs(dx) * 1.5f && vy < -800) openDrawer()
-                else if (drawerOpen && dy > dp(80) && abs(dy) > abs(dx) && vy > 800 && !drawer.canScrollUp()) closeDrawer()
-                return false
-            }
-        })
         root.postDelayed({ popIn = false }, 1500)
-        updateDots(0)
     }
 
     override fun onStart() {
@@ -191,25 +169,18 @@ class MainActivity : Activity() {
             lastRev = r
             popIn = true
             root.postDelayed({ popIn = false }, 1200)
-            computeGrid(); render(); drawer.refresh()
+            relayoutGrid()
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.hasCategory(Intent.CATEGORY_HOME)) {
-            if (drawerOpen) closeDrawer() else pager.setCurrentItem(0, true)
-        }
+        if (intent.hasCategory(Intent.CATEGORY_HOME)) pager.setCurrentItem(0, true)
     }
 
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
-        if (drawerOpen) closeDrawer() else pager.setCurrentItem(0, true)
-    }
-
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        gesture.onTouchEvent(ev)
-        return super.dispatchTouchEvent(ev)
+        pager.setCurrentItem(0, true)
     }
 
     private val appCb = object : LauncherApps.Callback() {
@@ -220,35 +191,50 @@ class MainActivity : Activity() {
         override fun onPackagesUnavailable(p: Array<out String>?, u: UserHandle?, r: Boolean) = reloadApps()
     }
 
-    private fun reloadApps() = runOnUiThread {
-        Repo.reload(this); drawer.setApps(Repo.apps); render()
+    private fun reloadApps() {
+        runOnUiThread { Repo.reload(this); render() }
     }
 
     // ------------------------------------------------------------ grid / render
 
-    private fun calcCellH(): Int {
-        val icon = dp(Prefs.iconDp(this))
-        val lab = if (Prefs.labels(this)) dp(24) else 0
-        return icon + lab + dp(16)
-    }
+    private fun relayoutGrid() { computeGrid(); render() }
 
+    /** Сетка зависит только от колонок/строк и размера экрана, но не от размера иконки. */
     private fun computeGrid() {
-        if (pager.width <= 0 || pager.height <= 0) return
-        cellH = calcCellH()
-        val icon = dp(Prefs.iconDp(this))
-        cols = max(2, pager.width / (icon + dp(12)))
-        rows = max(1, pager.height / cellH)
+        val w = content.width
+        val h = content.height - content.paddingTop - content.paddingBottom
+        if (w <= 0 || h <= 0) return
+        cols = Prefs.cols(this)
+        rows = Prefs.rows(this)
+        cellW = w / cols
+        cellH = max(dp(40), (h - dp(28) - dp(8)) / (rows + 1))
+        val labelH = if (Prefs.labels(this)) dp(22) else 0
+        val maxIcon = min(cellW - dp(8), cellH - labelH - dp(6))
+        iconDp = (min(dp(Prefs.iconDp(this)), maxIcon) / resources.displayMetrics.density).toInt().coerceAtLeast(24)
         (dock.layoutParams as LinearLayout.LayoutParams).height = cellH
         dock.requestLayout()
-        drawer.configure(cols, Prefs.iconDp(this), Prefs.labels(this), cellH)
         gridReady = true
     }
 
     private fun render() {
         if (!gridReady) return
+        syncApps()
         normalize()
+        setPageCount(max(1, (items.filter { it.page >= 0 }.maxOfOrNull { it.page } ?: 0) + 1))
         for ((p, cl) in pages.toMap()) fill(cl, p)
         fill(dock, -1)
+    }
+
+    /** Все установленные приложения автоматически лежат на столах; удалённые убираются. */
+    private fun syncApps() {
+        if (Repo.apps.isEmpty()) return
+        items.removeAll { it.type == 0 && Repo.find(it.cn) == null }
+        val have = items.filter { it.type == 0 }.map { it.cn }.toHashSet()
+        for (e in Repo.apps) {
+            val key = e.cn.flattenToString()
+            if (key in have) continue
+            place(Item(nextId(), 0, 0, 0, 0, 1, 1, key, -1))
+        }
     }
 
     private fun fill(cl: CellLayout, page: Int) {
@@ -266,7 +252,7 @@ class MainActivity : Activity() {
             0 -> {
                 val e = Repo.find(item.cn) ?: return
                 IconCell(this).apply {
-                    setup(Prefs.iconDp(ctx), Prefs.labels(ctx)); bind(e)
+                    setup(iconDp, Prefs.labels(ctx)); bind(e)
                     setOnClickListener { launch(e, it) }
                     setOnLongClickListener { startDrag(it, item); true }
                 }
@@ -276,32 +262,44 @@ class MainActivity : Activity() {
         cl.addView(v, CellLp(item.x, item.y, item.sx, item.sy))
         if (popIn) {
             v.alpha = 0f; v.scaleX = 0.6f; v.scaleY = 0.6f
-            v.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(index * 25L).setDuration(320)
-                .setInterpolator(OvershootInterpolator(1.6f)).start()
+            v.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(min(index, 20) * 25L).setDuration(320)
+                .setInterpolator(OvershootInterpolator(1.5f)).start()
         }
     }
 
+    /** Виджет в аккуратной карточке: отступы, скруглённые углы, полупрозрачная подложка. */
     private fun makeWidget(item: Item): View? {
         val info = mgr.getAppWidgetInfo(item.widgetId) ?: return null
         val hv = host.createView(this, item.widgetId, info) as LauncherHostView
-        hv.onLong = { startDrag(hv, item) }
         val d = resources.displayMetrics.density
-        hv.outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                outline.setRoundRect(0, 0, view.width, view.height, 20 * d)
+        val frame = FrameLayout(this).apply { setPadding(dp(6), dp(6), dp(6), dp(6)) }
+        val card = FrameLayout(this).apply {
+            background = GradientDrawable().apply { cornerRadius = dp(22).toFloat(); setColor(0x59000000) }
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(22).toFloat())
+                }
             }
+            clipToOutline = true
         }
-        hv.clipToOutline = true
-        val w = (item.sx * pager.width / cols / d).toInt()
-        val h = (item.sy * pager.height / rows / d).toInt()
+        card.addView(hv, FrameLayout.LayoutParams(MATCH, MATCH))
+        frame.addView(card, FrameLayout.LayoutParams(MATCH, MATCH))
+        hv.onLong = { startDrag(frame, item) }
+        val w = ((item.sx * cellW - dp(12)) / d).toInt()
+        val h = ((item.sy * cellH - dp(12)) / d).toInt()
         hv.post { hv.updateAppWidgetSize(null, w, h, w, h) }
-        return hv
+        return frame
     }
+
+    // ------------------------------------------------------------ placement
 
     private fun rowsOf(page: Int) = if (page == -1) 1 else rows
 
+    private fun overlapping(page: Int, x: Int, y: Int, sx: Int, sy: Int, ignore: Item?) =
+        items.filter { it !== ignore && it.page == page && x < it.x + it.sx && it.x < x + sx && y < it.y + it.sy && it.y < y + sy }
+
     private fun free(page: Int, x: Int, y: Int, sx: Int, sy: Int, ignore: Item?) =
-        items.none { it !== ignore && it.page == page && x < it.x + it.sx && it.x < x + sx && y < it.y + it.sy && it.y < y + sy }
+        overlapping(page, x, y, sx, sy, ignore).isEmpty()
 
     private fun findFree(page: Int, cx: Int, cy: Int, sx: Int, sy: Int, ignore: Item?): Pair<Int, Int>? {
         var best: Pair<Int, Int>? = null
@@ -315,7 +313,33 @@ class MainActivity : Activity() {
         return best
     }
 
-    /** После смены размера иконок/сетки возвращаем элементы в границы. */
+    private fun firstFree(page: Int, sx: Int, sy: Int, ignore: Item?): Pair<Int, Int>? {
+        for (y in 0..(rowsOf(page) - sy)) for (x in 0..(cols - sx)) if (free(page, x, y, sx, sy, ignore)) return x to y
+        return null
+    }
+
+    /** Добавляет элемент в первую свободную ячейку (по порядку), создавая новые столы при необходимости. */
+    private fun place(item: Item): Boolean {
+        for (p in 0 until 60) {
+            val s = firstFree(p, item.sx, item.sy, null) ?: continue
+            item.page = p; item.x = s.first; item.y = s.second
+            items.add(item)
+            return true
+        }
+        return false
+    }
+
+    /** Ставит виджет в точку; иконки, которые мешают, переезжают на свободные места. */
+    private fun placeWidgetAt(item: Item, page: Int, x: Int, y: Int): Boolean {
+        val ov = overlapping(page, x, y, item.sx, item.sy, item)
+        if (ov.any { it.type != 0 }) return false
+        items.removeAll(ov)
+        item.page = page; item.x = x; item.y = y
+        if (!items.contains(item)) items.add(item)
+        for (o in ov) place(o)
+        return true
+    }
+
     private fun normalize() {
         for (it0 in items.toList()) {
             val mr = rowsOf(it0.page)
@@ -323,16 +347,9 @@ class MainActivity : Activity() {
             if (it0.x + it0.sx <= cols && it0.y + it0.sy <= mr) continue
             val spot = findFree(it0.page, min(it0.x, cols - it0.sx), min(it0.y, mr - it0.sy), it0.sx, it0.sy, it0)
             if (spot != null) { it0.x = spot.first; it0.y = spot.second; continue }
-            var ok = false
-            for (p in 0 until pageCount) {
-                val sy = min(it0.sy, rows)
-                val s = findFree(p, 0, 0, it0.sx, sy, it0) ?: continue
-                it0.page = p; it0.sy = sy; it0.x = s.first; it0.y = s.second; ok = true; break
-            }
-            if (!ok) {
-                if (it0.type == 1) host.deleteAppWidgetId(it0.widgetId)
-                items.remove(it0)
-            }
+            items.remove(it0)
+            it0.sy = min(it0.sy, rows)
+            if (!place(it0) && it0.type == 1) host.deleteAppWidgetId(it0.widgetId)
         }
         save()
     }
@@ -358,6 +375,27 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun setPageCount(n: Int) {
+        val nn = max(1, n)
+        if (nn == pageCount) return
+        pageCount = nn
+        pages.keys.retainAll { it < nn }
+        pager.adapter?.notifyDataSetChanged()
+        pager.offscreenPageLimit = nn
+        rebuildDots()
+    }
+
+    private fun rebuildDots() {
+        dots.removeAllViews()
+        for (i in 0 until pageCount) dots.addView(
+            View(this).apply {
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
+            },
+            LinearLayout.LayoutParams(dp(7), dp(7)).apply { setMargins(dp(4), 0, dp(4), 0) }
+        )
+        updateDots(if (::pager.isInitialized) pager.currentItem else 0)
+    }
+
     private fun updateDots(sel: Int) {
         for (i in 0 until dots.childCount) {
             val on = i == sel
@@ -366,7 +404,7 @@ class MainActivity : Activity() {
         }
     }
 
-    // ------------------------------------------------------------ launch / drawer
+    // ------------------------------------------------------------ launch / menus
 
     private fun launch(e: AppEntry, v: View) {
         val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(e.cn)
@@ -376,43 +414,6 @@ class MainActivity : Activity() {
             startActivity(i, o.toBundle())
         } catch (ex: Exception) { toast("Не удалось открыть приложение") }
     }
-
-    private fun openDrawer() {
-        if (drawerOpen) return
-        drawerOpen = true
-        drawer.visibility = View.VISIBLE
-        drawer.alpha = 0f
-        drawer.translationY = root.height * 0.18f
-        drawer.animate().alpha(1f).translationY(0f).setStartDelay(0).setDuration(340)
-            .setInterpolator(DecelerateInterpolator(1.8f)).start()
-        content.animate().scaleX(0.9f).scaleY(0.9f).alpha(0f).setStartDelay(0).setDuration(340).start()
-        drawer.rv.post {
-            for (i in 0 until drawer.rv.childCount) {
-                val c = drawer.rv.getChildAt(i)
-                c.alpha = 0f; c.scaleX = 0.7f; c.scaleY = 0.7f
-                c.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(60L + i * 18L).setDuration(300)
-                    .setInterpolator(OvershootInterpolator(1.6f)).start()
-            }
-        }
-    }
-
-    private fun closeDrawer(animate: Boolean = true) {
-        if (!drawerOpen) return
-        drawerOpen = false
-        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(root.windowToken, 0)
-        val end = Runnable { drawer.visibility = View.GONE; drawer.reset() }
-        if (!animate) {
-            drawer.animate().cancel(); content.animate().cancel()
-            end.run()
-            content.alpha = 1f; content.scaleX = 1f; content.scaleY = 1f
-            return
-        }
-        drawer.animate().alpha(0f).translationY(root.height * 0.12f).setStartDelay(0).setDuration(240)
-            .setInterpolator(AccelerateInterpolator()).withEndAction(end).start()
-        content.animate().scaleX(1f).scaleY(1f).alpha(1f).setStartDelay(0).setDuration(260).start()
-    }
-
-    // ------------------------------------------------------------ menus
 
     private fun showHomeMenu() {
         val l = arrayOf("Виджеты", "Обои", "Настройки лаунчера")
@@ -425,29 +426,30 @@ class MainActivity : Activity() {
         }.show()
     }
 
-    private fun showAppMenu(e: AppEntry, item: Item?) {
-        val labels = ArrayList<String>()
-        val acts = ArrayList<() -> Unit>()
-        fun add(l: String, a: () -> Unit) { labels.add(l); acts.add(a) }
-        if (item == null) add("На рабочий стол") { addAppToHome(e) }
-        else add("Убрать с экрана") { removeItem(item) }
-        add("Сменить иконку…") {
-            iconTarget = e
-            @Suppress("DEPRECATION")
-            startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), REQ_ICON)
-        }
-        add("Сбросить иконку") { Icons.customFile(this, e).delete(); refreshAll() }
-        add("О приложении") {
-            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${e.cn.packageName}")))
-        }
-        add("Удалить") { startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:${e.cn.packageName}"))) }
-        AlertDialog.Builder(this).setTitle(e.label)
-            .setItems(labels.toTypedArray()) { _, i -> acts[i]() }.show()
+    private fun showAppMenu(e: AppEntry) {
+        val l = arrayOf("Сменить иконку…", "Сбросить иконку", "О приложении", "Удалить приложение")
+        AlertDialog.Builder(this).setTitle(e.label).setItems(l) { _, i ->
+            when (i) {
+                0 -> {
+                    iconTarget = e
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), REQ_ICON)
+                }
+                1 -> { Icons.customFile(this, e).delete(); render() }
+                2 -> startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${e.cn.packageName}")))
+                3 -> uninstall(e)
+            }
+        }.show()
+    }
+
+    private fun uninstall(e: AppEntry) {
+        startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:${e.cn.packageName}")))
     }
 
     private fun showWidgetMenu(item: Item) {
-        val l = arrayOf("Шире", "Уже", "Выше", "Ниже", "Убрать")
-        AlertDialog.Builder(this).setTitle("Виджет").setItems(l) { _, i ->
+        val l = arrayOf("Шире", "Уже", "Выше", "Ниже", "Убрать виджет")
+        AlertDialog.Builder(this).setTitle("Виджет ${item.sx}×${item.sy}").setItems(l) { _, i ->
             when (i) {
                 0 -> resize(item, 1, 0)
                 1 -> resize(item, -1, 0)
@@ -459,31 +461,22 @@ class MainActivity : Activity() {
     }
 
     private fun resize(item: Item, dx: Int, dy: Int) {
-        val nsx = (item.sx + dx).coerceIn(1, cols)
-        val nsy = (item.sy + dy).coerceIn(1, rows)
+        val osx = item.sx; val osy = item.sy
+        val nsx = (osx + dx).coerceIn(1, cols)
+        val nsy = (osy + dy).coerceIn(1, rows)
         val nx = min(item.x, cols - nsx)
         val ny = min(item.y, rows - nsy)
-        if (free(item.page, nx, ny, nsx, nsy, item)) {
-            item.sx = nsx; item.sy = nsy; item.x = nx; item.y = ny
-            save(); render()
-        } else toast("Нет места")
+        item.sx = nsx; item.sy = nsy
+        if (placeWidgetAt(item, item.page, nx, ny)) {
+            save(); render(); root.post { showWidgetMenu(item) }
+        } else {
+            item.sx = osx; item.sy = osy; toast("Нет места")
+        }
     }
-
-    private fun refreshAll() { render(); drawer.refresh() }
 
     private fun removeItem(item: Item) {
         if (item.type == 1) host.deleteAppWidgetId(item.widgetId)
         items.remove(item); save(); render()
-    }
-
-    private fun addAppToHome(e: AppEntry) {
-        for (p in (listOf(pager.currentItem) + (0 until pageCount)).distinct()) {
-            val s = findFree(p, 0, 0, 1, 1, null) ?: continue
-            items.add(Item(System.nanoTime(), 0, p, s.first, s.second, 1, 1, e.cn.flattenToString(), -1))
-            save(); render(); closeDrawer(); pager.setCurrentItem(p, false)
-            return
-        }
-        toast("На рабочих столах нет места")
     }
 
     // ------------------------------------------------------------ drag & drop
@@ -525,7 +518,9 @@ class MainActivity : Activity() {
         edgeRun = Runnable {
             edgeRun = null
             val n = pager.currentItem + dir
-            if (n in 0 until pageCount) pager.setCurrentItem(n, true)
+            if (n < 0 || n >= 20) return@Runnable
+            if (n >= pageCount) setPageCount(n + 1)   // новый пустой стол справа
+            pager.setCurrentItem(n, true)
         }
         root.postDelayed(edgeRun, 600)
     }
@@ -533,7 +528,10 @@ class MainActivity : Activity() {
     private fun cancelEdge() { edgeRun?.let { root.removeCallbacks(it) }; edgeRun = null; edgeDir = 0 }
 
     private fun handleDrop(item: Item, x: Float, y: Float) {
-        if (y <= removeZone.bottom) { removeItem(item); return }
+        if (y <= removeZone.bottom) {
+            if (item.type == 1) removeItem(item) else Repo.find(item.cn)?.let { uninstall(it) }
+            return
+        }
         val ro = IntArray(2); root.getLocationInWindow(ro)
         val dl = IntArray(2); dock.getLocationInWindow(dl)
         val toDock = item.type == 0 && y >= dl[1] - ro[1] - dp(8)
@@ -549,36 +547,85 @@ class MainActivity : Activity() {
         val maxRows = if (toDock) 1 else rows
         val cx = floor(px / cw - (sx - 1) / 2f).toInt().coerceIn(0, max(0, cols - sx))
         val cy = floor(py / ch - (sy - 1) / 2f).toInt().coerceIn(0, max(0, maxRows - sy))
-        val spot = findFree(page, cx, cy, sx, sy, item)
-        if (spot == null) { toast("Нет места"); return }
-        val same = page == item.page && spot.first == item.x && spot.second == item.y
-        item.page = page; item.x = spot.first; item.y = spot.second; item.sy = sy
+        val oldP = item.page; val oldX = item.x; val oldY = item.y
+
+        if (item.type == 0) {
+            val occ = items.firstOrNull {
+                it !== item && it.page == page && cx >= it.x && cx < it.x + it.sx && cy >= it.y && cy < it.y + it.sy
+            }
+            if (occ != null && occ.type == 0) {          // обмен местами
+                occ.page = oldP; occ.x = oldX; occ.y = oldY
+                item.page = page; item.x = cx; item.y = cy
+            } else {
+                val spot = findFree(page, cx, cy, 1, 1, item)
+                if (spot == null) { toast("Нет места"); return }
+                item.page = page; item.x = spot.first; item.y = spot.second
+            }
+        } else {
+            if (!placeWidgetAt(item, page, cx, cy)) {
+                val spot = findFree(page, cx, cy, sx, sy, item)
+                if (spot == null) { toast("Нет места"); return }
+                item.page = page; item.x = spot.first; item.y = spot.second
+            }
+        }
         save()
-        if (same) root.post {
-            if (item.type == 0) Repo.find(item.cn)?.let { showAppMenu(it, item) } else showWidgetMenu(item)
+        if (item.page == oldP && item.x == oldX && item.y == oldY) root.post {
+            if (item.type == 0) Repo.find(item.cn)?.let { showAppMenu(it) } else showWidgetMenu(item)
         }
     }
 
     // ------------------------------------------------------------ widgets
 
     private fun spanFor(p: AppWidgetProviderInfo): Pair<Int, Int> {
-        val cw = max(1, pager.width / cols)
-        val ch = max(1, pager.height / rows)
+        val cw = max(1, cellW)
+        val ch = max(1, cellH)
         return ceil(p.minWidth.toFloat() / cw).toInt().coerceIn(1, cols) to
                 ceil(p.minHeight.toFloat() / ch).toInt().coerceIn(1, rows)
     }
 
+    /** Список виджетов с превью, размером и названием приложения. */
     private fun pickWidget() {
         val pm = packageManager
         val list = mgr.installedProviders.sortedBy { it.loadLabel(pm)?.lowercase() ?: "" }
-        val names = list.map { p ->
-            val (sx, sy) = spanFor(p)
-            val app = try { pm.getApplicationLabel(pm.getApplicationInfo(p.provider.packageName, 0)).toString() }
-            catch (e: Exception) { p.provider.packageName }
-            "$app · ${p.loadLabel(pm)}  (${sx}×${sy})"
+        val b = AlertDialog.Builder(this)
+        val tv = TypedValue()
+        b.context.theme.resolveAttribute(android.R.attr.textColorPrimary, tv, true)
+        val txt = try { b.context.getColor(tv.resourceId) } catch (e: Exception) { Color.WHITE }
+        val ctx = this
+        val lv = ListView(this)
+        lv.adapter = object : BaseAdapter() {
+            override fun getCount() = list.size
+            override fun getItem(position: Int): Any = list[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val p = list[position]
+                val (sx, sy) = spanFor(p)
+                val app = try { pm.getApplicationLabel(pm.getApplicationInfo(p.provider.packageName, 0)).toString() }
+                catch (e: Exception) { p.provider.packageName }
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(16), dp(10), dp(16), dp(10))
+                }
+                val img = ImageView(ctx).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(0x22808080) }
+                    setPadding(dp(4), dp(4), dp(4), dp(4))
+                    val prev = try { p.loadPreviewImage(ctx, 0) ?: p.loadIcon(ctx, 0) } catch (e: Exception) { null }
+                    setImageDrawable(prev)
+                }
+                row.addView(img, LinearLayout.LayoutParams(dp(92), dp(68)))
+                row.addView(TextView(ctx).apply {
+                    text = "${p.loadLabel(pm)}\n$app · ${sx}×${sy}"
+                    textSize = 15f; setTextColor(txt)
+                    setPadding(dp(14), 0, 0, 0)
+                }, LinearLayout.LayoutParams(0, WRAP, 1f))
+                return row
+            }
         }
-        AlertDialog.Builder(this).setTitle("Выберите виджет")
-            .setItems(names.toTypedArray()) { _, i -> addWidget(list[i]) }.show()
+        val dlg = b.setTitle("Выберите виджет").setView(lv).create()
+        lv.setOnItemClickListener { _, _, i, _ -> dlg.dismiss(); addWidget(list[i]) }
+        dlg.show()
     }
 
     private fun addWidget(p: AppWidgetProviderInfo) {
@@ -603,15 +650,20 @@ class MainActivity : Activity() {
     private fun finishAdd() {
         val p = pendingInfo ?: return
         val (sx, sy) = spanFor(p)
-        var placed = false
-        for (page in (listOf(pager.currentItem) + (0 until pageCount)).distinct()) {
-            val s = findFree(page, 0, 0, sx, sy, null) ?: continue
-            items.add(Item(System.nanoTime(), 1, page, s.first, s.second, sx, sy, p.provider.flattenToString(), pendingId))
-            save(); render(); pager.setCurrentItem(page, true)
-            placed = true; break
+        val item = Item(nextId(), 1, 0, 0, 0, sx, sy, p.provider.flattenToString(), pendingId)
+        val cur = pager.currentItem
+        var page = cur
+        var pos: Pair<Int, Int>? = firstFree(cur, sx, sy, null)
+        if (pos == null) {  // стол занят иконками: ищем место, где нет других виджетов, иконки переедут
+            loop@ for (y in 0..(rows - sy)) for (x in 0..(cols - sx)) {
+                if (overlapping(cur, x, y, sx, sy, null).none { it.type != 0 }) { pos = x to y; break@loop }
+            }
         }
-        if (!placed) { toast("Нет места для виджета"); host.deleteAppWidgetId(pendingId) }
+        if (pos == null) { page = pageCount; pos = 0 to 0 }
+        placeWidgetAt(item, page, pos.first, pos.second)
         pendingId = -1; pendingInfo = null
+        save(); render()
+        root.post { pager.setCurrentItem(page, true) }
     }
 
     private fun cancelPending() {
@@ -643,7 +695,7 @@ class MainActivity : Activity() {
             val f = Icons.customFile(this, e)
             f.parentFile?.mkdirs()
             f.outputStream().use { sq.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            refreshAll()
+            render()
         } catch (ex: Exception) { toast("Не удалось загрузить картинку") }
     }
 }
