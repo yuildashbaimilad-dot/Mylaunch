@@ -7,7 +7,14 @@ import android.app.WallpaperManager
 import android.app.AlertDialog
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
+import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.Context
+import android.content.IntentFilter
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.content.Intent
 import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
@@ -45,6 +52,7 @@ import android.widget.ListView
 import android.widget.TextClock
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -107,6 +115,16 @@ class MainActivity : Activity() {
     private var imeBottom = 0
     private var blurAnim: ValueAnimator? = null
     private var contentBlur = 0f
+
+    private var lockView: LockScreenView? = null
+    private var showLockOnResume = false
+    private var resumed = false
+    private var sensorMgr: SensorManager? = null
+    private var tiltInit = false
+    private var bx = 0f
+    private var by = 0f
+    private var tx = 0f
+    private var ty = 0f
 
     private fun nextId() = ++idSeq
 
@@ -199,6 +217,8 @@ class MainActivity : Activity() {
         }
         root.setOnDragListener(dragListener)
         root.postDelayed({ popIn = false }, 1500)
+        ContextCompat.registerReceiver(this, screenReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     override fun onStart() {
@@ -215,7 +235,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (overlay == null) restoreContent()
+        resumed = true
+        if (overlay == null && lockView == null) restoreContent()
+        startTilt()
+        if (showLockOnResume) { showLockOnResume = false; root.post { showLock() } }
         val r = Prefs.rev(this)
         if (r != lastRev) {
             lastRev = r
@@ -226,15 +249,34 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        resumed = false
+        stopTilt()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try { unregisterReceiver(screenReceiver) } catch (e: Exception) { }
+    }
+
+    /** После блокировки экрана (если включено в настройках) показываем экран с часами. */
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) {
+            if (resumed && Prefs.lockAuto(this@MainActivity)) showLockOnResume = true
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.hasCategory(Intent.CATEGORY_HOME)) {
+        if (lockView == null && intent.hasCategory(Intent.CATEGORY_HOME)) {
             if (overlay != null) closeOverlay() else pager.setCurrentItem(0, true)
         }
     }
 
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
+        if (lockView != null) return
         if (overlay != null) closeOverlay() else pager.setCurrentItem(0, true)
     }
 
@@ -242,7 +284,7 @@ class MainActivity : Activity() {
     private val gesture by lazy {
         GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
-                if (e1 == null || overlay != null) return false
+                if (e1 == null || overlay != null || lockView != null) return false
                 val dy = e2.y - e1.y
                 val dx = e2.x - e1.x
                 if (dy > dp(110) && abs(dy) > abs(dx) * 1.5f && vy > 1000) openSearch()
@@ -266,6 +308,64 @@ class MainActivity : Activity() {
 
     private fun reloadApps() {
         runOnUiThread { Repo.reload(this); render() }
+    }
+
+    // ------------------------------------------------------------ экран блокировки (внутри лаунчера)
+
+    private fun showLock() {
+        if (lockView != null || overlay != null) return
+        val v = LockScreenView(this) { dismissLock() }
+        v.setInsets(insetTop, insetBottom)
+        root.addView(v, FrameLayout.LayoutParams(MATCH, MATCH))
+        lockView = v
+        v.alpha = 0f
+        v.animate().alpha(1f).setDuration(fx(320)).start()
+        v.playIntro()
+        dimContent(1.12f, 0f, 24f, 380)      // рабочий стол «уезжает» вглубь и размывается
+    }
+
+    private fun dismissLock() {
+        val v = lockView ?: return
+        lockView = null
+        root.removeView(v)
+        restoreContent()
+    }
+
+    // ------------------------------------------------------------ параллакс при наклоне
+
+    private val tiltListener = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            val ax = (-e.values[0] / 9.81f).coerceIn(-1f, 1f)
+            val ay = (e.values[2] / 9.81f).coerceIn(-1f, 1f)
+            if (!tiltInit) { bx = ax; by = ay; tx = 0f; ty = 0f; tiltInit = true }
+            bx += (ax - bx) * 0.004f; by += (ay - by) * 0.004f      // «нулевой» наклон = как вы держите телефон
+            tx += ((ax - bx) - tx) * 0.15f; ty += ((ay - by) - ty) * 0.15f
+            applyTilt(tx.coerceIn(-0.5f, 0.5f) * 2f, ty.coerceIn(-0.5f, 0.5f) * 2f)
+        }
+        override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+    }
+
+    private fun applyTilt(x: Float, y: Float) {
+        val m = dp(10).toFloat()
+        pager.translationX = x * m * 0.7f; pager.translationY = y * m * 0.5f
+        dock.translationX = x * m * 1.3f; dock.translationY = y * m * 0.9f
+        glance.translationX = x * m * 0.4f; glance.translationY = y * m * 0.3f
+        searchPill.translationX = x * m * 1.1f; searchPill.translationY = y * m * 0.8f
+        lockView?.setTilt(x, y)
+    }
+
+    private fun startTilt() {
+        if (!Fx.tilt) { applyTilt(0f, 0f); return }
+        val sm = getSystemService(SensorManager::class.java) ?: return
+        val s = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+        sensorMgr = sm
+        tiltInit = false
+        sm.registerListener(tiltListener, s, SensorManager.SENSOR_DELAY_UI)
+    }
+
+    private fun stopTilt() {
+        sensorMgr?.unregisterListener(tiltListener)
+        sensorMgr = null
     }
 
     // ------------------------------------------------------------ page effects / parallax
@@ -838,20 +938,22 @@ class MainActivity : Activity() {
     }
 
     private fun showHomeMenu() {
-        val l = arrayOf("Новая папка", "Виджеты", "Добавить страницу", "Убрать пустую страницу", "Обои", "Настройки лаунчера")
+        val l = arrayOf("Экран блокировки", "Новая папка", "Виджеты", "Добавить страницу",
+            "Убрать пустую страницу", "Обои", "Настройки лаунчера")
         AlertDialog.Builder(this).setItems(l) { _, i ->
             when (i) {
-                0 -> newFolder()
-                1 -> pickWidget()
-                2 -> {
+                0 -> showLock()
+                1 -> newFolder()
+                2 -> pickWidget()
+                3 -> {
                     Prefs.setMinPages(this, pageCount + 1); render()
                     root.post { pager.setCurrentItem(pageCount - 1, true) }
                 }
-                3 -> if (pageCount > 1 && items.none { it.page == pageCount - 1 }) {
+                4 -> if (pageCount > 1 && items.none { it.page == pageCount - 1 }) {
                     Prefs.setMinPages(this, pageCount - 1); render()
                 } else toast("Последняя страница не пустая")
-                4 -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SET_WALLPAPER), "Обои"))
-                5 -> startActivity(Intent(this, SettingsActivity::class.java))
+                5 -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SET_WALLPAPER), "Обои"))
+                6 -> startActivity(Intent(this, SettingsActivity::class.java))
             }
         }.show()
     }

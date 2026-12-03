@@ -25,6 +25,14 @@ object Prefs {
     fun pageFx(c: Context) = sp(c).getInt("page_fx", 0)
     fun glance(c: Context) = sp(c).getBoolean("glance", true)
     fun search(c: Context) = sp(c).getBoolean("search", true)
+    fun tilt(c: Context) = sp(c).getBoolean("tilt", true)
+    fun lockAuto(c: Context) = sp(c).getBoolean("lock_auto", false)
+    fun clockSx(c: Context) = sp(c).getInt("clock_sx", 100) / 100f
+    fun clockSy(c: Context) = sp(c).getInt("clock_sy", 130) / 100f
+    fun clockWeight(c: Context) = sp(c).getInt("clock_weight", 700)
+    fun clockStacked(c: Context) = sp(c).getBoolean("clock_stacked", true)
+    fun setClock(c: Context, sx: Float, sy: Float) =
+        sp(c).edit().putInt("clock_sx", (sx * 100).toInt()).putInt("clock_sy", (sy * 100).toInt()).apply()
     fun minPages(c: Context) = sp(c).getInt("min_pages", 1)
     fun setMinPages(c: Context, v: Int) = sp(c).edit().putInt("min_pages", v).apply()
     fun dockInit(c: Context) = sp(c).getBoolean("dock_init", false)
@@ -47,6 +55,10 @@ object Prefs {
     fun setPageFx(c: Context, v: Int) = put(c) { putInt("page_fx", v) }
     fun setGlance(c: Context, v: Boolean) = put(c) { putBoolean("glance", v) }
     fun setSearch(c: Context, v: Boolean) = put(c) { putBoolean("search", v) }
+    fun setTilt(c: Context, v: Boolean) = put(c) { putBoolean("tilt", v) }
+    fun setLockAuto(c: Context, v: Boolean) = put(c) { putBoolean("lock_auto", v) }
+    fun setClockWeight(c: Context, v: Int) = put(c) { putInt("clock_weight", v) }
+    fun setClockStacked(c: Context, v: Boolean) = put(c) { putBoolean("clock_stacked", v) }
     fun touch(c: Context) = put(c) { }
 }
 

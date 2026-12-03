@@ -40,9 +40,10 @@ object Fx {
     var parallax = true
     var speed = 1f
     var pageFx = 0
+    var tilt = true
     fun load(c: Context) {
         blur = Prefs.blur(c); parallax = Prefs.parallax(c)
-        speed = Prefs.speed(c) / 100f; pageFx = Prefs.pageFx(c)
+        speed = Prefs.speed(c) / 100f; pageFx = Prefs.pageFx(c); tilt = Prefs.tilt(c)
     }
 }
 

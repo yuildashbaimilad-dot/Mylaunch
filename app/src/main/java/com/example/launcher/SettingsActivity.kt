@@ -40,6 +40,11 @@ class SettingsActivity : Activity() {
     private var packValue: TextView? = null
     private var fxValue: TextView? = null
     private var speedValue: TextView? = null
+    private var styleValue: TextView? = null
+    private var weightValue: TextView? = null
+    private val styleNames = arrayOf("Две строки", "В одну строку")
+    private val weightNames = arrayOf("Тонкие", "Обычные", "Жирные", "Чёрные")
+    private val weightVals = intArrayOf(200, 400, 700, 900)
 
     private val fxNames = arrayOf("Параллакс", "Pixel", "3D-поворот", "Без эффекта")
     private val speedNames = arrayOf("Быстро", "Обычно", "Плавно")
@@ -124,6 +129,7 @@ class SettingsActivity : Activity() {
             choose("Переключение страниц", fxNames, Prefs.pageFx(this)) { Prefs.setPageFx(this, it); updateFxValues() }
         }
         addSwitch(card, "Параллакс обоев", "Обои смещаются вместе со страницами", Prefs.parallax(this)) { Prefs.setParallax(this, it) }
+        addSwitch(card, "Параллакс при наклоне", "Иконки слегка двигаются при наклоне телефона", Prefs.tilt(this)) { Prefs.setTilt(this, it) }
         addSwitch(card, "Размытие при анимациях", "Работает на Android 12 и новее", Prefs.blur(this)) { Prefs.setBlur(this, it) }
         speedValue = TextView(this).apply { textSize = 15f; setTextColor(sub) }
         addRow(card, "Скорость анимаций", null, speedValue) {
@@ -131,9 +137,29 @@ class SettingsActivity : Activity() {
         }
         updateFxValues()
 
+        // ---- Экран блокировки
+        card = section(col, "Экран блокировки")
+        addSwitch(card, "Часы после блокировки", "Показывать экран с часами, когда вы возвращаетесь на рабочий стол после блокировки телефона", Prefs.lockAuto(this)) { Prefs.setLockAuto(this, it) }
+        styleValue = TextView(this).apply { textSize = 15f; setTextColor(sub) }
+        addRow(card, "Стиль часов", "Две строки или одна", styleValue) {
+            choose("Стиль часов", styleNames, if (Prefs.clockStacked(this)) 0 else 1) { Prefs.setClockStacked(this, it == 0); updateLockValues() }
+        }
+        weightValue = TextView(this).apply { textSize = 15f; setTextColor(sub) }
+        addRow(card, "Толщина шрифта", null, weightValue) {
+            choose("Толщина шрифта", weightNames, weightIndex()) { Prefs.setClockWeight(this, weightVals[it]); updateLockValues() }
+        }
+        addRow(card, "Сбросить растяжение часов", null, null) {
+            Prefs.setClock(this, 1f, 1.3f)
+            Toast.makeText(this, "Готово", Toast.LENGTH_SHORT).show()
+        }
+        addNote(col, "Часы растягиваются щипком двумя пальцами (по ширине и высоте независимо), а потянув вниз, их можно «растянуть» резинкой. " +
+            "Это экран внутри лаунчера: настоящий экран блокировки Android сторонние приложения заменить не могут. " +
+            "Открыть его: долгое нажатие на пустое место → «Экран блокировки».")
+        updateLockValues()
+
         // ---- О лаунчере
         card = section(col, "О лаунчере")
-        addRow(card, "Версия", null, TextView(this).apply { text = "1.2"; textSize = 15f; setTextColor(sub) }, null)
+        addRow(card, "Версия", null, TextView(this).apply { text = "1.3"; textSize = 15f; setTextColor(sub) }, null)
         addRow(card, "Как пользоваться",
             "Долгое нажатие на пустое место — меню. Перетащите приложение на папку, чтобы добавить его. " +
                 "Нажмите на точки внизу, чтобы быстро перейти на страницу.", null, null)
@@ -244,6 +270,16 @@ class SettingsActivity : Activity() {
     private fun updateFxValues() {
         fxValue?.text = fxNames[Prefs.pageFx(this).coerceIn(0, fxNames.size - 1)] + "  ›"
         speedValue?.text = speedNames[speedIndex()] + "  ›"
+    }
+
+    private fun weightIndex(): Int {
+        val v = Prefs.clockWeight(this)
+        return weightVals.indices.minByOrNull { kotlin.math.abs(weightVals[it] - v) } ?: 2
+    }
+
+    private fun updateLockValues() {
+        styleValue?.text = styleNames[if (Prefs.clockStacked(this)) 0 else 1] + "  ›"
+        weightValue?.text = weightNames[weightIndex()] + "  ›"
     }
 
     private fun updatePackValue() {
