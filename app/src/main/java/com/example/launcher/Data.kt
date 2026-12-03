@@ -19,6 +19,12 @@ object Prefs {
     fun rev(c: Context) = sp(c).getInt("rev", 0)
     fun items(c: Context): String? = sp(c).getString("items", null)
     fun setItems(c: Context, s: String) = sp(c).edit().putString("items", s).apply()
+    fun parallax(c: Context) = sp(c).getBoolean("parallax", true)
+    fun blur(c: Context) = sp(c).getBoolean("blur", true)
+    fun speed(c: Context) = sp(c).getInt("speed", 100)
+    fun pageFx(c: Context) = sp(c).getInt("page_fx", 0)
+    fun glance(c: Context) = sp(c).getBoolean("glance", true)
+    fun search(c: Context) = sp(c).getBoolean("search", true)
     fun minPages(c: Context) = sp(c).getInt("min_pages", 1)
     fun setMinPages(c: Context, v: Int) = sp(c).edit().putInt("min_pages", v).apply()
     fun dockInit(c: Context) = sp(c).getBoolean("dock_init", false)
@@ -35,6 +41,12 @@ object Prefs {
     fun setCols(c: Context, v: Int) = put(c) { putInt("cols", v) }
     fun setRows(c: Context, v: Int) = put(c) { putInt("rows", v) }
     fun setPack(c: Context, v: String) = put(c) { putString("pack", v) }
+    fun setParallax(c: Context, v: Boolean) = put(c) { putBoolean("parallax", v) }
+    fun setBlur(c: Context, v: Boolean) = put(c) { putBoolean("blur", v) }
+    fun setSpeed(c: Context, v: Int) = put(c) { putInt("speed", v) }
+    fun setPageFx(c: Context, v: Int) = put(c) { putInt("page_fx", v) }
+    fun setGlance(c: Context, v: Boolean) = put(c) { putBoolean("glance", v) }
+    fun setSearch(c: Context, v: Boolean) = put(c) { putBoolean("search", v) }
     fun touch(c: Context) = put(c) { }
 }
 

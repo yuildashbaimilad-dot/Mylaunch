@@ -3,6 +3,7 @@ package com.example.launcher
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.ActivityOptions
+import android.app.WallpaperManager
 import android.app.AlertDialog
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
@@ -41,6 +42,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.TextClock
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.ViewCompat
@@ -75,6 +77,8 @@ class MainActivity : Activity() {
     private lateinit var dock: CellLayout
     private lateinit var dots: LinearLayout
     private lateinit var removeZone: TextView
+    private lateinit var glance: TextClock
+    private lateinit var searchPill: TextView
     private lateinit var host: LauncherHost
     private lateinit var mgr: AppWidgetManager
 
@@ -121,25 +125,29 @@ class MainActivity : Activity() {
         items.addAll(Store.load(this))
         pageCount = max(Prefs.minPages(this), (items.filter { it.page >= 0 }.maxOfOrNull { it.page } ?: 0) + 1)
         lastRev = Prefs.rev(this)
+        Fx.load(this)
 
         root = FrameLayout(this)
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
+        // Pixel-стиль: дата сверху
+        glance = TextClock(this).apply {
+            format12Hour = "EEE, d MMM"; format24Hour = "EEE, d MMM"
+            textSize = 26f; setTextColor(Color.WHITE); gravity = Gravity.CENTER_VERTICAL
+            setShadowLayer(10f, 0f, 2f, 0x66000000)
+            setPadding(dp(26), dp(6), dp(26), 0)
+        }
+        content.addView(glance, LinearLayout.LayoutParams(MATCH, dp(56)))
+
         pager = ViewPager2(this).apply {
             adapter = PageAdapter()
             offscreenPageLimit = pageCount
-            // Плавный 3D-переход + размытие соседних страниц (Android 12+)
-            setPageTransformer { page, pos ->
-                val a = min(abs(pos), 1f)
-                page.alpha = 1f - a * 0.55f
-                val s = 1f - a * 0.1f
-                page.scaleX = s; page.scaleY = s
-                page.cameraDistance = 9000f * resources.displayMetrics.density
-                page.rotationY = -pos * 12f
-                if (Build.VERSION.SDK_INT >= 31) page.setBlur(if (a < 0.03f) 0f else (a * 18f).roundToInt().toFloat())
-            }
+            setPageTransformer { page, pos -> transformPage(page, pos) }
             registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
                 override fun onPageSelected(position: Int) = updateDots(position)
+                override fun onPageScrolled(position: Int, positionOffset: Float, positionOffsetPixels: Int) {
+                    if (Fx.parallax && pageCount > 1) wallpaperOffset((position + positionOffset) / (pageCount - 1))
+                }
             })
         }
         content.addView(pager, LinearLayout.LayoutParams(MATCH, 0, 1f))
@@ -148,21 +156,24 @@ class MainActivity : Activity() {
         content.addView(dots, LinearLayout.LayoutParams(MATCH, dp(24)))
         rebuildDots()
 
-        val searchPill = TextView(this).apply {
-            text = "🔍   Поиск приложений"; textSize = 15f; setTextColor(0xCCFFFFFF.toInt())
-            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(20), 0, dp(20), 0)
-            background = glass(22, 0x40FFFFFF)
-            setOnClickListener { openSearch() }
-            pressAnim()
-        }
-        content.addView(searchPill, LinearLayout.LayoutParams(MATCH, dp(44)).apply { setMargins(dp(16), dp(4), dp(16), dp(8)) })
-
         dock = CellLayout(this).apply {
             rows = 1
             background = glass(28, 0x33FFFFFF)
             setOnLongClickListener { showHomeMenu(); true }
         }
-        content.addView(dock, LinearLayout.LayoutParams(MATCH, dp(96)).apply { bottomMargin = dp(8) })
+        content.addView(dock, LinearLayout.LayoutParams(MATCH, dp(96)).apply { bottomMargin = dp(10) })
+
+        // Pixel-стиль: светлая строка поиска внизу
+        searchPill = TextView(this).apply {
+            text = "🔍   Поиск приложений"; textSize = 16f; setTextColor(0xFF5F6368.toInt())
+            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(22), 0, dp(22), 0)
+            background = GradientDrawable().apply { cornerRadius = dp(26).toFloat(); setColor(0xF2FFFFFF.toInt()) }
+            elevation = dp(3).toFloat()
+            setOnClickListener { openSearch() }
+            pressAnim()
+        }
+        content.addView(searchPill, LinearLayout.LayoutParams(MATCH, dp(48)).apply { setMargins(dp(16), 0, dp(16), dp(10)) })
+        applyLayoutPrefs()
         root.addView(content, FrameLayout.LayoutParams(MATCH, MATCH))
 
         removeZone = TextView(this).apply {
@@ -208,6 +219,7 @@ class MainActivity : Activity() {
         val r = Prefs.rev(this)
         if (r != lastRev) {
             lastRev = r
+            Fx.load(this)
             popIn = true
             root.postDelayed({ popIn = false }, 1200)
             relayoutGrid()
@@ -256,6 +268,61 @@ class MainActivity : Activity() {
         runOnUiThread { Repo.reload(this); render() }
     }
 
+    // ------------------------------------------------------------ page effects / parallax
+
+    /** Эффекты перелистывания: 0 параллакс, 1 Pixel, 2 3D-поворот, 3 без эффекта. */
+    private fun transformPage(page: View, pos: Float) {
+        val a = min(abs(pos), 1f)
+        val p = pos.coerceIn(-1f, 1f)
+        var shift = false
+        when (Fx.pageFx) {
+            0 -> {
+                page.alpha = 1f - a * 0.45f
+                val s = 1f - a * 0.06f
+                page.scaleX = s; page.scaleY = s; page.rotationY = 0f
+                shift = true
+            }
+            1 -> {
+                page.alpha = 1f - a * 0.3f
+                val s = 1f - a * 0.03f
+                page.scaleX = s; page.scaleY = s; page.rotationY = 0f
+            }
+            2 -> {
+                page.alpha = 1f - a * 0.55f
+                val s = 1f - a * 0.1f
+                page.scaleX = s; page.scaleY = s
+                page.cameraDistance = 9000f * resources.displayMetrics.density
+                page.rotationY = -pos * 12f
+            }
+            else -> { page.alpha = 1f; page.scaleX = 1f; page.scaleY = 1f; page.rotationY = 0f }
+        }
+        // глубина: иконки в разных колонках едут с разной скоростью
+        val cl = page as? CellLayout
+        if (cl != null) for (i in 0 until cl.childCount) {
+            val ch = cl.getChildAt(i)
+            val lp = ch.layoutParams as? CellLp ?: continue
+            ch.translationX = if (shift) {
+                val depth = (lp.cx + lp.sx / 2f) / max(1, cols) - 0.5f
+                p * cl.width * (0.12f + depth * 0.3f)
+            } else 0f
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            val blurred = (Fx.pageFx == 0 || Fx.pageFx == 2) && a >= 0.03f
+            page.setBlur(if (blurred) (a * 16f).roundToInt().toFloat() else 0f)
+        }
+    }
+
+    /** Параллакс обоев: фон смещается вместе со страницами. */
+    private fun wallpaperOffset(x: Float) {
+        val tok = root.windowToken ?: return
+        try { WallpaperManager.getInstance(this).setWallpaperOffsets(tok, x.coerceIn(0f, 1f), 0.5f) } catch (e: Exception) { }
+    }
+
+    private fun applyLayoutPrefs() {
+        glance.visibility = if (Prefs.glance(this)) View.VISIBLE else View.GONE
+        searchPill.visibility = if (Prefs.search(this)) View.VISIBLE else View.GONE
+    }
+
     // ------------------------------------------------------------ blur / dim animations
 
     private fun blurContent(to: Float, dur: Long) {
@@ -271,8 +338,8 @@ class MainActivity : Activity() {
 
     private fun dimContent(scale: Float, alpha: Float, blur: Float, dur: Long = 280) {
         content.animate().scaleX(scale).scaleY(scale).alpha(alpha).setStartDelay(0)
-            .setDuration(dur).setInterpolator(Emphasized).start()
-        blurContent(blur, dur)
+            .setDuration(fx(dur)).setInterpolator(Emphasized).start()
+        blurContent(blur, fx(dur))
     }
 
     private fun restoreContent() = dimContent(1f, 1f, 0f, 300)
@@ -283,13 +350,17 @@ class MainActivity : Activity() {
 
     /** Сетка зависит только от колонок/строк и размера экрана, но не от размера иконки. */
     private fun computeGrid() {
+        applyLayoutPrefs()
+        if (!Fx.parallax) wallpaperOffset(0.5f)
         val w = content.width
         val h = content.height - content.paddingTop - content.paddingBottom
         if (w <= 0 || h <= 0) return
         cols = Prefs.cols(this)
         rows = Prefs.rows(this)
         cellW = w / cols
-        cellH = max(dp(40), (h - dp(88)) / (rows + 1))
+        val fixed = (if (glance.visibility == View.VISIBLE) dp(56) else 0) + dp(24) + dp(10) +
+                (if (searchPill.visibility == View.VISIBLE) dp(58) else 0)
+        cellH = max(dp(40), (h - fixed) / (rows + 1))
         val labelH = if (Prefs.labels(this)) dp(22) else 0
         val maxIcon = min(cellW - dp(8), cellH - labelH - dp(6))
         iconDp = (min(dp(Prefs.iconDp(this)), maxIcon) / resources.displayMetrics.density).toInt().coerceAtLeast(24)
@@ -379,7 +450,7 @@ class MainActivity : Activity() {
         cl.addView(v, CellLp(item.x, item.y, item.sx, item.sy))
         if (popIn) {
             v.alpha = 0f; v.scaleX = 0.6f; v.scaleY = 0.6f
-            v.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(min(index, 20) * 22L).setDuration(300)
+            v.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(min(index, 20) * 22L).setDuration(fx(300))
                 .setInterpolator(OvershootInterpolator(1.4f)).start()
         }
     }
@@ -479,8 +550,8 @@ class MainActivity : Activity() {
         root.addView(ov, FrameLayout.LayoutParams(MATCH, MATCH))
         overlay = ov
         ov.alpha = 0f; card.scaleX = 0.8f; card.scaleY = 0.8f
-        ov.animate().alpha(1f).setDuration(220).start()
-        card.animate().scaleX(1f).scaleY(1f).setDuration(320).setInterpolator(OvershootInterpolator(1.1f)).start()
+        ov.animate().alpha(1f).setDuration(fx(220)).start()
+        card.animate().scaleX(1f).scaleY(1f).setDuration(fx(320)).setInterpolator(OvershootInterpolator(1.1f)).start()
         dimContent(0.95f, 0.8f, 16f)
     }
 
@@ -581,7 +652,7 @@ class MainActivity : Activity() {
         overlay = panel; searchPanel = panel
 
         panel.alpha = 0f; panel.translationY = dp(28).toFloat()
-        panel.animate().alpha(1f).translationY(0f).setDuration(300).setInterpolator(Emphasized).start()
+        panel.animate().alpha(1f).translationY(0f).setDuration(fx(300)).setInterpolator(Emphasized).start()
         dimContent(0.94f, 0.6f, 22f, 300)
         et.requestFocus()
         et.postDelayed({ imm.showSoftInput(et, InputMethodManager.SHOW_IMPLICIT) }, 150)
@@ -592,7 +663,7 @@ class MainActivity : Activity() {
         overlay = null; searchPanel = null
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(root.windowToken, 0)
         if (animate) {
-            ov.animate().alpha(0f).setDuration(200).setInterpolator(Accelerated)
+            ov.animate().alpha(0f).setDuration(fx(200)).setInterpolator(Accelerated)
                 .withEndAction { root.removeView(ov) }.start()
         } else root.removeView(ov)
         if (restore) restoreContent()
@@ -729,6 +800,7 @@ class MainActivity : Activity() {
         pages.keys.retainAll { it < nn }
         pager.adapter?.notifyDataSetChanged()
         pager.offscreenPageLimit = nn
+        try { WallpaperManager.getInstance(this).setWallpaperOffsetSteps(1f / max(1, nn - 1), 1f) } catch (e: Exception) { }
         rebuildDots()
     }
 

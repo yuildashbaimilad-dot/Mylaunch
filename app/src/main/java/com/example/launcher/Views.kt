@@ -34,10 +34,26 @@ import kotlin.math.min
 val Emphasized = PathInterpolator(0.05f, 0.7f, 0.1f, 1f)
 val Accelerated = PathInterpolator(0.3f, 0f, 0.8f, 0.15f)
 
+/** Настройки эффектов (читаются из Prefs). */
+object Fx {
+    var blur = true
+    var parallax = true
+    var speed = 1f
+    var pageFx = 0
+    fun load(c: Context) {
+        blur = Prefs.blur(c); parallax = Prefs.parallax(c)
+        speed = Prefs.speed(c) / 100f; pageFx = Prefs.pageFx(c)
+    }
+}
+
+/** Длительность анимации с учётом настройки скорости. */
+fun fx(ms: Long): Long = max(1L, (ms * Fx.speed).toLong())
+
 /** Размытие (Android 12+). На старых версиях ничего не делает. */
 fun View.setBlur(r: Float) {
     if (Build.VERSION.SDK_INT >= 31) {
-        setRenderEffect(if (r < 0.5f) null else RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP))
+        val rr = if (Fx.blur) r else 0f
+        setRenderEffect(if (rr < 0.5f) null else RenderEffect.createBlurEffect(rr, rr, Shader.TileMode.CLAMP))
     }
 }
 
